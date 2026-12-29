@@ -1,0 +1,65 @@
+# Python & Virtual Environments
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Model Checkpoints & Large Binary Weights (Upload to HuggingFace, not Git!)
+*.pt
+*.pth
+*.ckpt
+*.bin
+*.safetensors
+*.onnx
+results/**/*.pt
+results/**/checkpoints/
+results/checkpoints/
+results/public_viral/latent_alphazero_rsi/round*_verified_selfplay.json
+
+# Cached Datasets & Large NumPy / Archive Artifacts
+data/
+*.npz
+*.npy
+*.parquet
+*.arrow
+*.h5
+colab_bundle*.tar.gz
+colab_wave*.tar.gz
+*.tar.gz
+*.zip
+
+# Local Runtime Locks, Logs & Machine-Specific Environment Configs
+.gpu.lock
+.gpu.lock*
+env_config.json
+*.log
+*.pid
+tmp*
+results/**/*.log
+results/*.log
+results/*_smoke/
+
+# Secrets, Credentials & Cloud Tokens (NEVER commit!)
+.env
+.env.*
+*.pem
+*.key
+*credentials*.json
+*secret*.json
+.colab*
+
+# OS / Editor Junk
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.tmp

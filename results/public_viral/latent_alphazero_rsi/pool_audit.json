@@ -1,0 +1,28 @@
+{
+  "n_pool": 30000,
+  "pool_hash": "37edcd4c166e1e8239089ff6c7c93048b3d03096bf36e8e5e2ca16c08c09fc83",
+  "preserved_prefix_n": 4000,
+  "preserved_prefix_hash": "595291ac7d345676a0b75b191dcb8da56e33be1e2c096e134e93e43333ef9cec",
+  "min_train_csv_row": 7001,
+  "max_train_csv_row": 66672,
+  "answer_column_read": false,
+  "n_test_full_rows_excluded": 422786,
+  "test_full_d4_digit_excluded": true,
+  "skipped_overlap_candidates": 4000,
+  "exact_overlap_vs_all_protected": 0,
+  "d4_digit_overlap_vs_all_protected": 0,
+  "exact_overlap_vs_test_full_422k": 0,
+  "d4_digit_overlap_vs_test_full_422k": 0,
+  "strata_counts": {
+    "r0": 3005,
+    "r1_19": 11972,
+    "r20p": 15023
+  },
+  "protected_hashes": {
+    "train_1k": "789230c25b1f31d9e4b3522b242aad50bba3c7ed7fadb0ce21c8c542da6a6075",
+    "id_val": "fed62223b59b4c244bb4a7b1970558b895aeeda025295cb2452c2c0bf6e963a5",
+    "id_test": "2e1e4ad8dc63dd7fa35c8bf77d6196758051266233c8f49efc679b50ffd71d3d",
+    "public_test_2k": "1587f058e1df56e4dd3f6f0a686f8d3ebb3717c214db83db806508a50f155c3a",
+    "public_test_10k": "e364f44834c20d06275157db09cc8ef46ce69e54a027317286158d3eafca13ee"
+  }
+}

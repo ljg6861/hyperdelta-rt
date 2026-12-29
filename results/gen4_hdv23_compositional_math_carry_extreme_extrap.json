@@ -1,0 +1,200 @@
+{
+  "lengths": [
+    12,
+    16,
+    24,
+    32,
+    48,
+    64
+  ],
+  "n_per_len": 200,
+  "K": 2,
+  "T": 8,
+  "by_seed": {
+    "42": {
+      "ckpt": "gen4_hdv23_compositional_math_carry_hyper_delta_v23_lr3e-03_s42.pt",
+      "per_len": {
+        "12": {
+          "em_pct": 75.0,
+          "tok_pct": 88.96,
+          "msb_pct": 93.5,
+          "lsb_pct": 85.5
+        },
+        "16": {
+          "em_pct": 65.5,
+          "tok_pct": 83.68,
+          "msb_pct": 87.5,
+          "lsb_pct": 82.5
+        },
+        "24": {
+          "em_pct": 53.0,
+          "tok_pct": 86.2,
+          "msb_pct": 90.0,
+          "lsb_pct": 86.0
+        },
+        "32": {
+          "em_pct": 51.5,
+          "tok_pct": 84.92,
+          "msb_pct": 89.5,
+          "lsb_pct": 87.5
+        },
+        "48": {
+          "em_pct": 31.5,
+          "tok_pct": 81.7,
+          "msb_pct": 85.0,
+          "lsb_pct": 84.0
+        },
+        "64": {
+          "em_pct": 9.5,
+          "tok_pct": 81.1,
+          "msb_pct": 61.5,
+          "lsb_pct": 81.0
+        }
+      }
+    },
+    "137": {
+      "ckpt": "gen4_hdv23_compositional_math_carry_hyper_delta_v23_lr3e-03_s137.pt",
+      "per_len": {
+        "12": {
+          "em_pct": 99.5,
+          "tok_pct": 99.96,
+          "msb_pct": 100.0,
+          "lsb_pct": 100.0
+        },
+        "16": {
+          "em_pct": 97.5,
+          "tok_pct": 99.82,
+          "msb_pct": 99.5,
+          "lsb_pct": 99.0
+        },
+        "24": {
+          "em_pct": 98.5,
+          "tok_pct": 99.94,
+          "msb_pct": 100.0,
+          "lsb_pct": 100.0
+        },
+        "32": {
+          "em_pct": 97.0,
+          "tok_pct": 99.45,
+          "msb_pct": 100.0,
+          "lsb_pct": 99.0
+        },
+        "48": {
+          "em_pct": 93.5,
+          "tok_pct": 99.86,
+          "msb_pct": 100.0,
+          "lsb_pct": 99.5
+        },
+        "64": {
+          "em_pct": 93.0,
+          "tok_pct": 99.88,
+          "msb_pct": 100.0,
+          "lsb_pct": 99.5
+        }
+      }
+    },
+    "2025": {
+      "ckpt": "gen4_hdv23_compositional_math_carry_hyper_delta_v23_lr3e-03_s2025.pt",
+      "per_len": {
+        "12": {
+          "em_pct": 100.0,
+          "tok_pct": 100.0,
+          "msb_pct": 100.0,
+          "lsb_pct": 100.0
+        },
+        "16": {
+          "em_pct": 96.0,
+          "tok_pct": 99.62,
+          "msb_pct": 99.5,
+          "lsb_pct": 100.0
+        },
+        "24": {
+          "em_pct": 82.5,
+          "tok_pct": 98.6,
+          "msb_pct": 99.0,
+          "lsb_pct": 99.5
+        },
+        "32": {
+          "em_pct": 76.5,
+          "tok_pct": 98.42,
+          "msb_pct": 98.5,
+          "lsb_pct": 100.0
+        },
+        "48": {
+          "em_pct": 78.5,
+          "tok_pct": 98.68,
+          "msb_pct": 98.0,
+          "lsb_pct": 99.0
+        },
+        "64": {
+          "em_pct": 78.0,
+          "tok_pct": 98.8,
+          "msb_pct": 97.0,
+          "lsb_pct": 100.0
+        }
+      }
+    }
+  },
+  "summary": {
+    "12": {
+      "em_mean": 91.5,
+      "em_std": 14.29,
+      "tok_mean": 96.31,
+      "seeds": [
+        75.0,
+        99.5,
+        100.0
+      ]
+    },
+    "16": {
+      "em_mean": 86.33,
+      "em_std": 18.06,
+      "tok_mean": 94.37,
+      "seeds": [
+        65.5,
+        97.5,
+        96.0
+      ]
+    },
+    "24": {
+      "em_mean": 78.0,
+      "em_std": 23.08,
+      "tok_mean": 94.91,
+      "seeds": [
+        53.0,
+        98.5,
+        82.5
+      ]
+    },
+    "32": {
+      "em_mean": 75.0,
+      "em_std": 22.79,
+      "tok_mean": 94.27,
+      "seeds": [
+        51.5,
+        97.0,
+        76.5
+      ]
+    },
+    "48": {
+      "em_mean": 67.83,
+      "em_std": 32.35,
+      "tok_mean": 93.41,
+      "seeds": [
+        31.5,
+        93.5,
+        78.5
+      ]
+    },
+    "64": {
+      "em_mean": 60.17,
+      "em_std": 44.51,
+      "tok_mean": 93.26,
+      "seeds": [
+        9.5,
+        93.0,
+        78.0
+      ]
+    }
+  }
+}

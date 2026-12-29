@@ -1,0 +1,346 @@
+{
+  "schema_version": "1.0",
+  "generated_by": "bench-eng",
+  "verification_policy": "ALL recorded scores extracted directly from official arXiv primary LaTeX/TikZ/vector-PDF sources (ZERO guessed or interpolated numbers).",
+  "chomsky": {
+    "title": "DeepMind Chomsky Hierarchy OOD Generalization (N=1..40 -> N=41..500)",
+    "citation": "Delétang et al., ICLR 2023 (arXiv:2207.02098, Table 2 & Appendix Table 5)",
+    "url": "https://arxiv.org/abs/2207.02098",
+    "repo": "https://github.com/google-deepmind/neural_networks_chomsky_hierarchy",
+    "protocol": "Train uniformly on lengths N=1..40; evaluate uniform length-averaged per-token OOD accuracy (%) across unseen lengths N=41..500 under non-autoregressive empty-token transduction (|y| empty tokens appended to input x; BinaryAddition masked <= termination token). Table 2 reports max over 10 seeds & HPs/PEs; Table 5 mean±std also stored below.",
+    "metric": "ood_41_500_token_acc_pct",
+    "columns": [
+      "even_pairs",
+      "parity_check",
+      "modular_arithmetic_simple",
+      "cycle_navigation",
+      "reverse_string",
+      "binary_addition",
+      "duplicate_string"
+    ],
+    "task_levels": {
+      "even_pairs": "Regular [R]",
+      "parity_check": "Regular [R]",
+      "modular_arithmetic_simple": "Regular [R]",
+      "cycle_navigation": "Regular [R]",
+      "reverse_string": "DCF",
+      "binary_addition": "CS",
+      "duplicate_string": "CS"
+    },
+    "random_chance_pct": {
+      "even_pairs": 50.0,
+      "parity_check": 50.0,
+      "modular_arithmetic_simple": 20.0,
+      "cycle_navigation": 20.0,
+      "reverse_string": 50.0,
+      "binary_addition": 50.0,
+      "duplicate_string": 50.0
+    },
+    "models": {
+      "Tape-RNN": {
+        "source": "Delétang et al. ICLR 2023 (arXiv:2207.02098, Table 2)",
+        "table_ref": "tables/scores.tex (Table 2 max) & tables/scores_means_variances.tex (Table 5 mean±std)",
+        "params": "h=256 + Tape(d=8)",
+        "scores": {
+          "even_pairs": 100.0,
+          "parity_check": 100.0,
+          "modular_arithmetic_simple": 100.0,
+          "cycle_navigation": 100.0,
+          "reverse_string": 100.0,
+          "binary_addition": 100.0,
+          "duplicate_string": 100.0
+        },
+        "mean_std_table5": {
+          "even_pairs": "100.0 ± 0.0",
+          "parity_check": "100.0 ± 0.0",
+          "modular_arithmetic_simple": "100.0 ± 0.0",
+          "cycle_navigation": "100.0 ± 0.0",
+          "reverse_string": "90.7 ± 15.6",
+          "binary_addition": "74.3 ± 10.6",
+          "duplicate_string": "90.0 ± 16.3"
+        },
+        "notes": "Single-layer RNN (h=256) augmented with differentiable tape (cell dim 8) + computation tokens."
+      },
+      "Stack-RNN": {
+        "source": "Delétang et al. ICLR 2023 (arXiv:2207.02098, Table 2)",
+        "table_ref": "tables/scores.tex (Table 2 max) & tables/scores_means_variances.tex (Table 5 mean±std)",
+        "params": "h=256 + Stack(d=8)",
+        "scores": {
+          "even_pairs": 100.0,
+          "parity_check": 100.0,
+          "modular_arithmetic_simple": 100.0,
+          "cycle_navigation": 100.0,
+          "reverse_string": 100.0,
+          "binary_addition": 52.7,
+          "duplicate_string": 52.8
+        },
+        "mean_std_table5": {
+          "even_pairs": "100.0 ± 0.0",
+          "parity_check": "100.0 ± 0.0",
+          "modular_arithmetic_simple": "100.0 ± 0.0",
+          "cycle_navigation": "96.8 ± 6.6",
+          "reverse_string": "96.2 ± 12.1",
+          "binary_addition": "50.9 ± 0.9",
+          "duplicate_string": "51.6 ± 0.6"
+        },
+        "notes": "Single-layer RNN (h=256) with differentiable stack (cell dim 8); solves Regular + DCF, fails CS."
+      },
+      "LSTM": {
+        "source": "Delétang et al. ICLR 2023 (arXiv:2207.02098, Table 2)",
+        "table_ref": "tables/scores.tex (Table 2 max) & tables/scores_means_variances.tex (Table 5 mean±std)",
+        "params": "1L h=256",
+        "scores": {
+          "even_pairs": 100.0,
+          "parity_check": 100.0,
+          "modular_arithmetic_simple": 100.0,
+          "cycle_navigation": 100.0,
+          "reverse_string": 60.9,
+          "binary_addition": 55.5,
+          "duplicate_string": 57.6
+        },
+        "mean_std_table5": {
+          "even_pairs": "100.0 ± 0.0",
+          "parity_check": "100.0 ± 0.0",
+          "modular_arithmetic_simple": "100.0 ± 0.0",
+          "cycle_navigation": "90.0 ± 10.8",
+          "reverse_string": "59.5 ± 1.0",
+          "binary_addition": "54.8 ± 0.4",
+          "duplicate_string": "56.5 ± 0.9"
+        },
+        "notes": "Single-layer LSTM (h=256); solves all 4 Regular tasks, fails DCF Reverse & CS tasks."
+      },
+      "RNN": {
+        "source": "Delétang et al. ICLR 2023 (arXiv:2207.02098, Table 2)",
+        "table_ref": "tables/scores.tex (Table 2 max) & tables/scores_means_variances.tex (Table 5 mean±std)",
+        "params": "1L h=256",
+        "scores": {
+          "even_pairs": 100.0,
+          "parity_check": 100.0,
+          "modular_arithmetic_simple": 100.0,
+          "cycle_navigation": 100.0,
+          "reverse_string": 62.0,
+          "binary_addition": 50.3,
+          "duplicate_string": 50.3
+        },
+        "mean_std_table5": {
+          "even_pairs": "100.0 ± 0.0",
+          "parity_check": "95.5 ± 14.2",
+          "modular_arithmetic_simple": "100.0 ± 0.0",
+          "cycle_navigation": "100.0 ± 0.0",
+          "reverse_string": "60.4 ± 2.3",
+          "binary_addition": "49.5 ± 0.3",
+          "duplicate_string": "50.2 ± 0.0"
+        },
+        "notes": "Vanilla Elman RNN (h=256); solves Regular tasks, fails DCF & CS."
+      },
+      "Transformer": {
+        "source": "Delétang et al. ICLR 2023 (arXiv:2207.02098, Table 2)",
+        "table_ref": "tables/scores.tex (Table 2 max over 5 PEs: none, sin/cos, RoPE, ALiBi, Relative) & Table 5 mean±std",
+        "params": "5L d=64",
+        "scores": {
+          "even_pairs": 96.4,
+          "parity_check": 52.0,
+          "modular_arithmetic_simple": 24.2,
+          "cycle_navigation": 61.9,
+          "reverse_string": 62.3,
+          "binary_addition": 54.3,
+          "duplicate_string": 52.8
+        },
+        "mean_std_table5": {
+          "even_pairs": "67.7 ± 15.2",
+          "parity_check": "50.4 ± 0.7",
+          "modular_arithmetic_simple": "23.1 ± 0.8",
+          "cycle_navigation": "33.9 ± 10.5",
+          "reverse_string": "56.1 ± 2.7",
+          "binary_addition": "51.7 ± 1.3",
+          "duplicate_string": "52.8 ± 0.0"
+        },
+        "notes": "5-block Transformer encoder (d=64, best across 5 positional encodings). Fails Parity (52.0%), ModArith (24.2%), CycleNav (61.9%), Reverse (62.3%), BinAdd (54.3%), Duplicate (52.8%). Note: in Table 7 autoregressive decoder mode, Transformer scores 53.5 Reverse / 69.0 BinAdd / 100.0 Duplicate."
+      }
+    }
+  },
+  "mqar": {
+    "title": "Stanford Zoology Multi-Query Associative Recall (MQAR, vocab=8192)",
+    "citation": "Arora et al., ICLR 2024 (arXiv:2312.04927, Fig. 2) & Yang et al., NeurIPS 2024 (DeltaNet, arXiv:2406.06484, Fig. 4)",
+    "urls": [
+      "https://arxiv.org/abs/2312.04927",
+      "https://arxiv.org/abs/2406.06484",
+      "https://arxiv.org/abs/2402.18668"
+    ],
+    "repo": "https://github.com/HazyResearch/zoology",
+    "protocol": "Exact Zoology MQAR (vocab_size=8192, power_a=0.01 query spacing, causal next-token prediction evaluated strictly on query value tokens). Primary columns span length/KV scaling at d=64 (L64/KV4, L128/KV8, L256/KV16, L512/KV64 from Arora et al. ICLR 2024 Fig. 2 vector PDF) and dimension scaling on hardest L512/KV64 (d=64, 128, 256 from both Arora et al. Fig. 2 and Yang et al. DeltaNet NeurIPS 2024 Fig. 4 verbatim TikZ source).",
+    "metric": "query_token_acc_pct",
+    "columns": [
+      "l64_kv4_d64",
+      "l128_kv8_d64",
+      "l256_kv16_d64",
+      "l512_kv64_d64",
+      "l512_kv64_d128",
+      "l512_kv64_d256"
+    ],
+    "models": {
+      "Attention": {
+        "source": "Arora et al. ICLR 2024 (arXiv:2312.04927, Fig. 2 exact vector-PDF extraction)",
+        "table_ref": "Figures/Main/Figure2/figure2.pdf (2L causal MHA, O(N) KV-cache)",
+        "params": "2L d=64..256 (O(N) KV)",
+        "scores": {
+          "l64_kv4_d64": 99.7,
+          "l128_kv8_d64": 99.8,
+          "l256_kv16_d64": 99.6,
+          "l512_kv64_d64": 100.0,
+          "l512_kv64_d128": 100.0,
+          "l512_kv64_d256": 100.0
+        },
+        "notes": "Quadratic softmax attention (O(N) KV-cache); achieves ~100% across all sequence lengths and dimensions."
+      },
+      "DeltaNet": {
+        "source": "Yang et al. NeurIPS 2024 (arXiv:2406.06484, Fig. 4 verbatim TikZ figure/mqar.tex)",
+        "table_ref": "figure/mqar.tex (Sequence Length: 512, Key-Value Pairs: 64)",
+        "params": "2L d=64..256 (O(1) state)",
+        "scores": {
+          "l512_kv64_d64": 100.0,
+          "l512_kv64_d128": 100.0,
+          "l512_kv64_d256": 100.0
+        },
+        "notes": "Exact verbatim TikZ points from arXiv:2406.06484 figure/mqar.tex (d=512 also 100.0%). Only L512/KV64 is published in Fig. 4; shorter panels intentionally omitted rather than guessed."
+      },
+      "Mamba": {
+        "source": "Yang et al. NeurIPS 2024 (arXiv:2406.06484, Fig. 4 verbatim TikZ figure/mqar.tex)",
+        "table_ref": "figure/mqar.tex (Sequence Length: 512, Key-Value Pairs: 64)",
+        "params": "2L d=64..256 (O(1) state)",
+        "scores": {
+          "l512_kv64_d64": 81.0,
+          "l512_kv64_d128": 100.0,
+          "l512_kv64_d256": 100.0
+        },
+        "notes": "Exact verbatim TikZ points from arXiv:2406.06484 figure/mqar.tex (d=512 also 100.0%)."
+      },
+      "GLA": {
+        "source": "Yang et al. NeurIPS 2024 (arXiv:2406.06484, Fig. 4 verbatim TikZ figure/mqar.tex)",
+        "table_ref": "figure/mqar.tex (Sequence Length: 512, Key-Value Pairs: 64)",
+        "params": "2L d=64..256 (O(1) state)",
+        "scores": {
+          "l512_kv64_d64": 22.0,
+          "l512_kv64_d128": 95.0,
+          "l512_kv64_d256": 100.0
+        },
+        "notes": "Exact verbatim TikZ points from arXiv:2406.06484 figure/mqar.tex (d=512 also 100.0%)."
+      },
+      "RetNet": {
+        "source": "Yang et al. NeurIPS 2024 (arXiv:2406.06484, Fig. 4 verbatim TikZ figure/mqar.tex)",
+        "table_ref": "figure/mqar.tex (Sequence Length: 512, Key-Value Pairs: 64)",
+        "params": "2L d=64..256 (O(1) state)",
+        "scores": {
+          "l512_kv64_d64": 5.0,
+          "l512_kv64_d128": 87.0,
+          "l512_kv64_d256": 96.0
+        },
+        "notes": "Exact verbatim TikZ points from arXiv:2406.06484 figure/mqar.tex (d=512 is 97.0%)."
+      },
+      "BaseConv": {
+        "source": "Arora et al. ICLR 2024 (arXiv:2312.04927, Fig. 2 exact vector-PDF extraction)",
+        "table_ref": "Figures/Main/Figure2/figure2.pdf",
+        "params": "2L d=64..256",
+        "scores": {
+          "l64_kv4_d64": 69.9,
+          "l128_kv8_d64": 37.2,
+          "l256_kv16_d64": 14.0,
+          "l512_kv64_d64": 2.0,
+          "l512_kv64_d128": 1.5,
+          "l512_kv64_d256": 2.1
+        },
+        "notes": "Reaches 71.2% only at d=512 on L512/KV64."
+      },
+      "RWKV": {
+        "source": "Arora et al. ICLR 2024 (arXiv:2312.04927, Fig. 2) & Yang et al. 2024 (Fig. 4 RWKV4)",
+        "table_ref": "2312.04927 Fig. 2 vector PDF (DeltaNet Fig. 4 RWKV4 at L512/KV64: d64=0, d128=0, d256=20, d512=35)",
+        "params": "2L d=64..256 (O(1) state)",
+        "scores": {
+          "l64_kv4_d64": 75.8,
+          "l128_kv8_d64": 17.5,
+          "l256_kv16_d64": 4.7,
+          "l512_kv64_d64": 0.8,
+          "l512_kv64_d128": 1.8,
+          "l512_kv64_d256": 14.9
+        },
+        "notes": "Exact vector-PDF points from Arora et al. Fig. 2 (reaches 36.6% at d=512; Yang et al. Fig. 4 reports RWKV4 = 0/0/20/35%)."
+      },
+      "Hyena": {
+        "source": "Arora et al. ICLR 2024 (arXiv:2312.04927, Fig. 2) & Yang et al. 2024 (Fig. 4)",
+        "table_ref": "2312.04927 Fig. 2 vector PDF (DeltaNet Fig. 4 Hyena at L512/KV64: d64=0, d128=0, d256=12, d512=20)",
+        "params": "2L d=64..256",
+        "scores": {
+          "l64_kv4_d64": 51.6,
+          "l128_kv8_d64": 17.1,
+          "l256_kv16_d64": 4.2,
+          "l512_kv64_d64": 0.8,
+          "l512_kv64_d128": 3.0,
+          "l512_kv64_d256": 9.4
+        },
+        "notes": "Exact vector-PDF points from Arora et al. Fig. 2 (reaches 17.2% at d=512; Yang et al. Fig. 4 reports Hyena = 0/0/12/20%)."
+      },
+      "H3": {
+        "source": "Arora et al. ICLR 2024 (arXiv:2312.04927, Fig. 2 exact vector-PDF extraction)",
+        "table_ref": "Figures/Main/Figure2/figure2.pdf",
+        "params": "2L d=64..256",
+        "scores": {
+          "l64_kv4_d64": 92.6,
+          "l128_kv8_d64": 24.7,
+          "l256_kv16_d64": 7.5,
+          "l512_kv64_d64": 0.5,
+          "l512_kv64_d128": 1.5,
+          "l512_kv64_d256": 2.1
+        },
+        "notes": "Exact vector-PDF points from Arora et al. Fig. 2 (reaches 8.7% at d=512)."
+      }
+    },
+    "additional_published_notes": {
+      "Based": {
+        "source": "Arora et al., ICML 2024 (arXiv:2402.18668, Fig. 1 tradeoff/figure.pdf)",
+        "notes": "Based (sliding-window W=64 + Taylor degree-2 linear attention) was benchmarked on a multi-length state-size tradeoff sweep (L=64..1024, KV=4..256) rather than the fixed-d (512,64) grid; it reaches ~99.5% MQAR accuracy at >=128 KB recurrent state (2^17-2^19 B) vs Attention's O(N) KV-cache. Omitted from fixed-d table cells to strictly avoid guessing unrecorded numbers."
+      },
+      "zoology_fig2_full_4x4_vector_pdf": {
+        "source": "Arora et al., ICLR 2024 (arXiv:2312.04927, Figures/Main/Figure2/figure2.pdf)",
+        "d_models": [64, 128, 256, 512],
+        "L64_KV4": {
+          "Attention": [99.7, 99.9, 100.0, 100.0],
+          "H3": [92.6, 99.7, 98.9, 97.7],
+          "RWKV": [75.8, 93.3, 96.8, 98.5],
+          "BaseConv": [69.9, 94.2, 96.4, 99.9],
+          "Hyena": [51.6, 75.1, 84.4, 86.5]
+        },
+        "L128_KV8": {
+          "Attention": [99.8, 100.0, 100.0, 100.0],
+          "BaseConv": [37.2, 61.3, 84.3, 96.4],
+          "H3": [24.7, 73.6, 91.4, 76.1],
+          "RWKV": [17.5, 49.6, 75.5, 93.0],
+          "Hyena": [17.1, 64.3, 73.6, 84.0]
+        },
+        "L256_KV16": {
+          "Attention": [99.6, 100.0, 100.0, 100.0],
+          "BaseConv": [14.0, 33.5, 81.5, 93.8],
+          "H3": [7.5, 64.2, 62.0, 66.8],
+          "RWKV": [4.7, 6.1, 67.3, 79.4],
+          "Hyena": [4.2, 13.2, 53.5, 69.2]
+        },
+        "L512_KV64": {
+          "Attention": [100.0, 100.0, 100.0, 100.0],
+          "BaseConv": [2.0, 1.5, 2.1, 71.2],
+          "RWKV": [0.8, 1.8, 14.9, 36.6],
+          "Hyena": [0.8, 3.0, 9.4, 17.2],
+          "H3": [0.5, 1.5, 2.1, 8.7]
+        }
+      },
+      "deltanet_fig4_L512_KV64_tikz": {
+        "source": "Yang et al., NeurIPS 2024 (arXiv:2406.06484, figure/mqar.tex)",
+        "d_models": [64, 128, 256, 512],
+        "DeltaNet": [100.0, 100.0, 100.0, 100.0],
+        "Mamba": [81.0, 100.0, 100.0, 100.0],
+        "GLA": [22.0, 95.0, 100.0, 100.0],
+        "RetNet": [5.0, 87.0, 96.0, 97.0],
+        "RWKV4": [0.0, 0.0, 20.0, 35.0],
+        "Hyena": [0.0, 0.0, 12.0, 20.0]
+      }
+    }
+  }
+}

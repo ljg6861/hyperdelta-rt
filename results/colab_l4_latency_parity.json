@@ -1,0 +1,1201 @@
+{
+  "timestamp_utc": "2026-12-28T06:14:21.905054+00:00",
+  "hardware": {
+    "gpu": "NVIDIA L4",
+    "torch": "2.14.1+cu130",
+    "cuda": "13.0",
+    "dtype": "bfloat16",
+    "compile": false
+  },
+  "domains": {
+    "csp_sudoku": {
+      "L36_B64": {
+        "batch_size": 64,
+        "seq_len": 36,
+        "models": {
+          "standard_iso_param": {
+            "non_embed_params": 3213568,
+            "runs": {
+              "K1_T1": {
+                "K": 1,
+                "T": 1,
+                "ms_per_ex": 0.0767,
+                "tok_per_sec": 469535.9,
+                "flops_per_ex": 236666880.0,
+                "gflops_per_ex": 0.2367,
+                "peak_vram_mb": 116.48
+              }
+            }
+          },
+          "standard_iso_flop": {
+            "non_embed_params": 8033536,
+            "runs": {
+              "K1_T1": {
+                "K": 1,
+                "T": 1,
+                "ms_per_ex": 0.1829,
+                "tok_per_sec": 196850.9,
+                "flops_per_ex": 591446016.0,
+                "gflops_per_ex": 0.5914,
+                "peak_vram_mb": 125.67
+              }
+            }
+          },
+          "huginn": {
+            "non_embed_params": 3249408,
+            "runs": {
+              "K1_T8": {
+                "K": 1,
+                "T": 8,
+                "ms_per_ex": 0.4653,
+                "tok_per_sec": 77368.5,
+                "flops_per_ex": 1108131840.0,
+                "gflops_per_ex": 1.1081,
+                "peak_vram_mb": 118.76
+              },
+              "K1_T16": {
+                "K": 1,
+                "T": 16,
+                "ms_per_ex": 0.8676,
+                "tok_per_sec": 41494.0,
+                "flops_per_ex": 2101395456.0,
+                "gflops_per_ex": 2.1014,
+                "peak_vram_mb": 118.76
+              },
+              "K1_T32": {
+                "K": 1,
+                "T": 32,
+                "ms_per_ex": 1.6901,
+                "tok_per_sec": 21300.3,
+                "flops_per_ex": 4087922688.0,
+                "gflops_per_ex": 4.0879,
+                "peak_vram_mb": 118.76
+              },
+              "K1_T64": {
+                "K": 1,
+                "T": 64,
+                "ms_per_ex": 3.2277,
+                "tok_per_sec": 11153.6,
+                "flops_per_ex": 8060977152.0,
+                "gflops_per_ex": 8.061,
+                "peak_vram_mb": 118.76
+              }
+            }
+          },
+          "dual_stream": {
+            "non_embed_params": 3214592,
+            "runs": {
+              "K1_T8": {
+                "K": 1,
+                "T": 8,
+                "ms_per_ex": 0.3319,
+                "tok_per_sec": 108453.2,
+                "flops_per_ex": 1412775936.0,
+                "gflops_per_ex": 1.4128,
+                "peak_vram_mb": 137.58
+              },
+              "K1_T16": {
+                "K": 1,
+                "T": 16,
+                "ms_per_ex": 0.647,
+                "tok_per_sec": 55644.1,
+                "flops_per_ex": 2825404416.0,
+                "gflops_per_ex": 2.8254,
+                "peak_vram_mb": 137.58
+              },
+              "K1_T32": {
+                "K": 1,
+                "T": 32,
+                "ms_per_ex": 1.3059,
+                "tok_per_sec": 27566.2,
+                "flops_per_ex": 5650661376.0,
+                "gflops_per_ex": 5.6507,
+                "peak_vram_mb": 137.58
+              },
+              "K1_T64": {
+                "K": 1,
+                "T": 64,
+                "ms_per_ex": 2.6773,
+                "tok_per_sec": 13446.5,
+                "flops_per_ex": 11301175296.0,
+                "gflops_per_ex": 11.3012,
+                "peak_vram_mb": 137.58
+              }
+            }
+          },
+          "hyper_delta_v23": {
+            "non_embed_params": 3267054,
+            "runs": {
+              "K1_T8": {
+                "K": 1,
+                "T": 8,
+                "ms_per_ex": 0.7295,
+                "tok_per_sec": 49346.5,
+                "flops_per_ex": 911235072.0,
+                "gflops_per_ex": 0.9112,
+                "peak_vram_mb": 202.92
+              },
+              "K1_T16": {
+                "K": 1,
+                "T": 16,
+                "ms_per_ex": 1.3683,
+                "tok_per_sec": 26309.1,
+                "flops_per_ex": 1696733184.0,
+                "gflops_per_ex": 1.6967,
+                "peak_vram_mb": 202.92
+              },
+              "K2_T8": {
+                "K": 2,
+                "T": 8,
+                "ms_per_ex": 0.7779,
+                "tok_per_sec": 46278.5,
+                "flops_per_ex": 1761570816.0,
+                "gflops_per_ex": 1.7616,
+                "peak_vram_mb": 307.67
+              },
+              "K2_T16": {
+                "K": 2,
+                "T": 16,
+                "ms_per_ex": 1.3982,
+                "tok_per_sec": 25746.9,
+                "flops_per_ex": 3332567040.0,
+                "gflops_per_ex": 3.3326,
+                "peak_vram_mb": 305.67
+              },
+              "K2_T32": {
+                "K": 2,
+                "T": 32,
+                "ms_per_ex": 2.7157,
+                "tok_per_sec": 13256.2,
+                "flops_per_ex": 6598336512.0,
+                "gflops_per_ex": 6.5983,
+                "peak_vram_mb": 310.92
+              },
+              "K2_T64": {
+                "K": 2,
+                "T": 64,
+                "ms_per_ex": 5.2112,
+                "tok_per_sec": 6908.2,
+                "flops_per_ex": 12882321408.0,
+                "gflops_per_ex": 12.8823,
+                "peak_vram_mb": 310.92
+              },
+              "K4_T16": {
+                "K": 4,
+                "T": 16,
+                "ms_per_ex": 2.1406,
+                "tok_per_sec": 16817.6,
+                "flops_per_ex": 6598336512.0,
+                "gflops_per_ex": 6.5983,
+                "peak_vram_mb": 509.45
+              },
+              "K4_T32": {
+                "K": 4,
+                "T": 32,
+                "ms_per_ex": 4.2304,
+                "tok_per_sec": 8509.8,
+                "flops_per_ex": 13129875456.0,
+                "gflops_per_ex": 13.1299,
+                "peak_vram_mb": 517.45
+              },
+              "K8_T16": {
+                "K": 8,
+                "T": 16,
+                "ms_per_ex": 4.9975,
+                "tok_per_sec": 7203.7,
+                "flops_per_ex": 13129875456.0,
+                "gflops_per_ex": 13.1299,
+                "peak_vram_mb": 913.64
+              },
+              "K16_T16": {
+                "K": 16,
+                "T": 16,
+                "ms_per_ex": 11.2681,
+                "tok_per_sec": 3194.9,
+                "flops_per_ex": 26192953344.0,
+                "gflops_per_ex": 26.193,
+                "peak_vram_mb": 1724.77
+              }
+            }
+          }
+        }
+      }
+    },
+    "graph_reasoning": {
+      "L121_B64": {
+        "batch_size": 64,
+        "seq_len": 121,
+        "models": {
+          "standard_iso_param": {
+            "non_embed_params": 3213568,
+            "runs": {
+              "K1_T1": {
+                "K": 1,
+                "T": 1,
+                "ms_per_ex": 0.0792,
+                "tok_per_sec": 1527283.5,
+                "flops_per_ex": 837467136.0,
+                "gflops_per_ex": 0.8375,
+                "peak_vram_mb": 162.8
+              }
+            }
+          },
+          "standard_iso_flop": {
+            "non_embed_params": 8033536,
+            "runs": {
+              "K1_T1": {
+                "K": 1,
+                "T": 1,
+                "ms_per_ex": 0.1872,
+                "tok_per_sec": 646250.5,
+                "flops_per_ex": 2093110272.0,
+                "gflops_per_ex": 2.0931,
+                "peak_vram_mb": 171.98
+              }
+            }
+          },
+          "huginn": {
+            "non_embed_params": 3249408,
+            "runs": {
+              "K1_T8": {
+                "K": 1,
+                "T": 8,
+                "ms_per_ex": 0.504,
+                "tok_per_sec": 240077.1,
+                "flops_per_ex": 3914003456.0,
+                "gflops_per_ex": 3.914,
+                "peak_vram_mb": 172.8
+              },
+              "K1_T16": {
+                "K": 1,
+                "T": 16,
+                "ms_per_ex": 0.9153,
+                "tok_per_sec": 132190.8,
+                "flops_per_ex": 7420982272.0,
+                "gflops_per_ex": 7.421,
+                "peak_vram_mb": 172.8
+              },
+              "K1_T32": {
+                "K": 1,
+                "T": 32,
+                "ms_per_ex": 1.6782,
+                "tok_per_sec": 72102.3,
+                "flops_per_ex": 14434939904.0,
+                "gflops_per_ex": 14.4349,
+                "peak_vram_mb": 172.8
+              },
+              "K1_T64": {
+                "K": 1,
+                "T": 64,
+                "ms_per_ex": 3.4301,
+                "tok_per_sec": 35275.9,
+                "flops_per_ex": 28462855168.0,
+                "gflops_per_ex": 28.4629,
+                "peak_vram_mb": 172.8
+              }
+            }
+          },
+          "dual_stream": {
+            "non_embed_params": 3214592,
+            "runs": {
+              "K1_T8": {
+                "K": 1,
+                "T": 8,
+                "ms_per_ex": 0.4512,
+                "tok_per_sec": 268164.8,
+                "flops_per_ex": 4874755072.0,
+                "gflops_per_ex": 4.8748,
+                "peak_vram_mb": 225.42
+              },
+              "K1_T16": {
+                "K": 1,
+                "T": 16,
+                "ms_per_ex": 0.9029,
+                "tok_per_sec": 134013.5,
+                "flops_per_ex": 9749138432.0,
+                "gflops_per_ex": 9.7491,
+                "peak_vram_mb": 225.42
+              },
+              "K1_T32": {
+                "K": 1,
+                "T": 32,
+                "ms_per_ex": 1.8106,
+                "tok_per_sec": 66828.0,
+                "flops_per_ex": 19497905152.0,
+                "gflops_per_ex": 19.4979,
+                "peak_vram_mb": 225.42
+              },
+              "K1_T64": {
+                "K": 1,
+                "T": 64,
+                "ms_per_ex": 3.6017,
+                "tok_per_sec": 33595.1,
+                "flops_per_ex": 38995438592.0,
+                "gflops_per_ex": 38.9954,
+                "peak_vram_mb": 225.42
+              }
+            }
+          },
+          "hyper_delta_v23": {
+            "non_embed_params": 3267054,
+            "runs": {
+              "K1_T8": {
+                "K": 1,
+                "T": 8,
+                "ms_per_ex": 0.8268,
+                "tok_per_sec": 146351.3,
+                "flops_per_ex": 2779611136.0,
+                "gflops_per_ex": 2.7796,
+                "peak_vram_mb": 384.97
+              },
+              "K2_T8": {
+                "K": 2,
+                "T": 8,
+                "ms_per_ex": 1.5934,
+                "tok_per_sec": 75940.0,
+                "flops_per_ex": 5342608384.0,
+                "gflops_per_ex": 5.3426,
+                "peak_vram_mb": 660.54
+              },
+              "K2_T16": {
+                "K": 2,
+                "T": 16,
+                "ms_per_ex": 3.0286,
+                "tok_per_sec": 39952.6,
+                "flops_per_ex": 10027523072.0,
+                "gflops_per_ex": 10.0275,
+                "peak_vram_mb": 660.32
+              },
+              "K2_T32": {
+                "K": 2,
+                "T": 32,
+                "ms_per_ex": 5.9879,
+                "tok_per_sec": 20207.6,
+                "flops_per_ex": 19821392896.0,
+                "gflops_per_ex": 19.8214,
+                "peak_vram_mb": 676.32
+              },
+              "K2_T64": {
+                "K": 2,
+                "T": 64,
+                "ms_per_ex": 11.7914,
+                "tok_per_sec": 10261.7,
+                "flops_per_ex": 38561051648.0,
+                "gflops_per_ex": 38.5611,
+                "peak_vram_mb": 676.32
+              },
+              "K4_T16": {
+                "K": 4,
+                "T": 16,
+                "ms_per_ex": 7.2472,
+                "tok_per_sec": 16696.2,
+                "flops_per_ex": 19821392896.0,
+                "gflops_per_ex": 19.8214,
+                "peak_vram_mb": 1198.64
+              },
+              "K4_T32": {
+                "K": 4,
+                "T": 32,
+                "ms_per_ex": 14.428,
+                "tok_per_sec": 8386.4,
+                "flops_per_ex": 39409132544.0,
+                "gflops_per_ex": 39.4091,
+                "peak_vram_mb": 1228.89
+              },
+              "K8_T32": {
+                "K": 8,
+                "T": 32,
+                "ms_per_ex": 32.8528,
+                "tok_per_sec": 3683.1,
+                "flops_per_ex": 78584611840.0,
+                "gflops_per_ex": 78.5846,
+                "peak_vram_mb": 2335.74
+              }
+            }
+          }
+        }
+      }
+    },
+    "compositional_math_carry": {
+      "L9_8digit_B64": {
+        "batch_size": 64,
+        "seq_len": 9,
+        "models": {
+          "standard_iso_param": {
+            "non_embed_params": 3213568,
+            "runs": {
+              "K1_T1": {
+                "K": 1,
+                "T": 1,
+                "ms_per_ex": 0.0792,
+                "tok_per_sec": 113632.1,
+                "flops_per_ex": 58687488.0,
+                "gflops_per_ex": 0.0587,
+                "peak_vram_mb": 103.8
+              }
+            }
+          },
+          "standard_iso_flop": {
+            "non_embed_params": 8033536,
+            "runs": {
+              "K1_T1": {
+                "K": 1,
+                "T": 1,
+                "ms_per_ex": 0.2026,
+                "tok_per_sec": 44420.8,
+                "flops_per_ex": 145889280.0,
+                "gflops_per_ex": 0.1459,
+                "peak_vram_mb": 112.99
+              }
+            }
+          },
+          "huginn": {
+            "non_embed_params": 3249408,
+            "runs": {
+              "K1_T8": {
+                "K": 1,
+                "T": 8,
+                "ms_per_ex": 0.497,
+                "tok_per_sec": 18109.7,
+                "flops_per_ex": 273070080.0,
+                "gflops_per_ex": 0.2731,
+                "peak_vram_mb": 104.02
+              },
+              "K1_T16": {
+                "K": 1,
+                "T": 16,
+                "ms_per_ex": 0.9062,
+                "tok_per_sec": 9932.1,
+                "flops_per_ex": 517404672.0,
+                "gflops_per_ex": 0.5174,
+                "peak_vram_mb": 104.02
+              },
+              "K1_T64": {
+                "K": 1,
+                "T": 64,
+                "ms_per_ex": 3.4402,
+                "tok_per_sec": 2616.1,
+                "flops_per_ex": 1983412224.0,
+                "gflops_per_ex": 1.9834,
+                "peak_vram_mb": 104.02
+              }
+            }
+          },
+          "dual_stream": {
+            "non_embed_params": 3214592,
+            "runs": {
+              "K1_T8": {
+                "K": 1,
+                "T": 8,
+                "ms_per_ex": 0.3464,
+                "tok_per_sec": 25978.5,
+                "flops_per_ex": 350724096.0,
+                "gflops_per_ex": 0.3507,
+                "peak_vram_mb": 109.64
+              },
+              "K1_T16": {
+                "K": 1,
+                "T": 16,
+                "ms_per_ex": 0.6718,
+                "tok_per_sec": 13395.9,
+                "flops_per_ex": 700895232.0,
+                "gflops_per_ex": 0.7009,
+                "peak_vram_mb": 109.64
+              },
+              "K1_T64": {
+                "K": 1,
+                "T": 64,
+                "ms_per_ex": 2.7049,
+                "tok_per_sec": 3327.3,
+                "flops_per_ex": 2801922048.0,
+                "gflops_per_ex": 2.8019,
+                "peak_vram_mb": 109.64
+              }
+            }
+          },
+          "hyper_delta_v23": {
+            "non_embed_params": 3267054,
+            "runs": {
+              "K1_T8": {
+                "K": 1,
+                "T": 8,
+                "ms_per_ex": 0.7424,
+                "tok_per_sec": 12122.9,
+                "flops_per_ex": 326728704.0,
+                "gflops_per_ex": 0.3267,
+                "peak_vram_mb": 142.88
+              },
+              "K2_T2": {
+                "K": 2,
+                "T": 2,
+                "ms_per_ex": 0.2941,
+                "tok_per_sec": 30601.0,
+                "flops_per_ex": 196196352.0,
+                "gflops_per_ex": 0.1962,
+                "peak_vram_mb": 186.57
+              },
+              "K2_T4": {
+                "K": 2,
+                "T": 4,
+                "ms_per_ex": 0.4865,
+                "tok_per_sec": 18499.8,
+                "flops_per_ex": 343772160.0,
+                "gflops_per_ex": 0.3438,
+                "peak_vram_mb": 186.94
+              },
+              "K2_T8": {
+                "K": 2,
+                "T": 8,
+                "ms_per_ex": 0.7844,
+                "tok_per_sec": 11474.1,
+                "flops_per_ex": 638923776.0,
+                "gflops_per_ex": 0.6389,
+                "peak_vram_mb": 188.13
+              },
+              "K2_T64": {
+                "K": 2,
+                "T": 64,
+                "ms_per_ex": 5.1695,
+                "tok_per_sec": 1741.0,
+                "flops_per_ex": 4802774016.0,
+                "gflops_per_ex": 4.8028,
+                "peak_vram_mb": 188.81
+              }
+            }
+          }
+        }
+      },
+      "L65_64digit_B64": {
+        "batch_size": 64,
+        "seq_len": 65,
+        "models": {
+          "standard_iso_param": {
+            "non_embed_params": 3213568,
+            "runs": {
+              "K1_T1": {
+                "K": 1,
+                "T": 1,
+                "ms_per_ex": 0.0774,
+                "tok_per_sec": 839964.1,
+                "flops_per_ex": 438763520.0,
+                "gflops_per_ex": 0.4388,
+                "peak_vram_mb": 134.65
+              }
+            }
+          },
+          "standard_iso_flop": {
+            "non_embed_params": 8033536,
+            "runs": {
+              "K1_T1": {
+                "K": 1,
+                "T": 1,
+                "ms_per_ex": 0.2022,
+                "tok_per_sec": 321443.8,
+                "flops_per_ex": 1090918400.0,
+                "gflops_per_ex": 1.0909,
+                "peak_vram_mb": 143.84
+              }
+            }
+          },
+          "huginn": {
+            "non_embed_params": 3249408,
+            "runs": {
+              "K1_T8": {
+                "K": 1,
+                "T": 8,
+                "ms_per_ex": 0.4842,
+                "tok_per_sec": 134240.7,
+                "flops_per_ex": 2039265280.0,
+                "gflops_per_ex": 2.0393,
+                "peak_vram_mb": 137.62
+              }
+            }
+          },
+          "dual_stream": {
+            "non_embed_params": 3214592,
+            "runs": {
+              "K1_T8": {
+                "K": 1,
+                "T": 8,
+                "ms_per_ex": 0.3423,
+                "tok_per_sec": 189911.1,
+                "flops_per_ex": 2577735680.0,
+                "gflops_per_ex": 2.5777,
+                "peak_vram_mb": 167.48
+              }
+            }
+          },
+          "hyper_delta_v23": {
+            "non_embed_params": 3267054,
+            "runs": {
+              "K2_T8": {
+                "K": 2,
+                "T": 8,
+                "ms_per_ex": 1.2604,
+                "tok_per_sec": 51570.5,
+                "flops_per_ex": 3175719936.0,
+                "gflops_per_ex": 3.1757,
+                "peak_vram_mb": 620.84
+              }
+            }
+          }
+        }
+      }
+    },
+    "s5_group": {
+      "L23_OOD12_B64": {
+        "batch_size": 64,
+        "seq_len": 23,
+        "models": {
+          "standard_iso_param": {
+            "non_embed_params": 3213568,
+            "runs": {
+              "K1_T1": {
+                "K": 1,
+                "T": 1,
+                "ms_per_ex": 0.0779,
+                "tok_per_sec": 295302.4,
+                "flops_per_ex": 150120448.0,
+                "gflops_per_ex": 0.1501,
+                "peak_vram_mb": 111.34
+              }
+            }
+          },
+          "standard_iso_flop": {
+            "non_embed_params": 8033536,
+            "runs": {
+              "K1_T1": {
+                "K": 1,
+                "T": 1,
+                "ms_per_ex": 0.188,
+                "tok_per_sec": 122340.6,
+                "flops_per_ex": 374947840.0,
+                "gflops_per_ex": 0.3749,
+                "peak_vram_mb": 120.53
+              }
+            }
+          },
+          "huginn": {
+            "non_embed_params": 3249408,
+            "runs": {
+              "K1_T8": {
+                "K": 1,
+                "T": 8,
+                "ms_per_ex": 0.4751,
+                "tok_per_sec": 48406.2,
+                "flops_per_ex": 702603264.0,
+                "gflops_per_ex": 0.7026,
+                "peak_vram_mb": 111.19
+              },
+              "K1_T16": {
+                "K": 1,
+                "T": 16,
+                "ms_per_ex": 0.9039,
+                "tok_per_sec": 25444.8,
+                "flops_per_ex": 1332289536.0,
+                "gflops_per_ex": 1.3323,
+                "peak_vram_mb": 111.19
+              },
+              "K1_T64": {
+                "K": 1,
+                "T": 64,
+                "ms_per_ex": 3.4308,
+                "tok_per_sec": 6703.9,
+                "flops_per_ex": 5110407168.0,
+                "gflops_per_ex": 5.1104,
+                "peak_vram_mb": 111.19
+              }
+            }
+          },
+          "dual_stream": {
+            "non_embed_params": 3214592,
+            "runs": {
+              "K1_T8": {
+                "K": 1,
+                "T": 8,
+                "ms_per_ex": 0.333,
+                "tok_per_sec": 69061.0,
+                "flops_per_ex": 899074048.0,
+                "gflops_per_ex": 0.8991,
+                "peak_vram_mb": 123.6
+              },
+              "K1_T16": {
+                "K": 1,
+                "T": 16,
+                "ms_per_ex": 0.6532,
+                "tok_per_sec": 35213.3,
+                "flops_per_ex": 1797912576.0,
+                "gflops_per_ex": 1.7979,
+                "peak_vram_mb": 123.6
+              },
+              "K1_T64": {
+                "K": 1,
+                "T": 64,
+                "ms_per_ex": 2.6488,
+                "tok_per_sec": 8683.1,
+                "flops_per_ex": 7190943744.0,
+                "gflops_per_ex": 7.1909,
+                "peak_vram_mb": 123.6
+              }
+            }
+          },
+          "hyper_delta_v23": {
+            "non_embed_params": 3267241,
+            "runs": {
+              "K1_T8": {
+                "K": 1,
+                "T": 8,
+                "ms_per_ex": 0.7311,
+                "tok_per_sec": 31460.9,
+                "flops_per_ex": 760754176.0,
+                "gflops_per_ex": 0.7608,
+                "peak_vram_mb": 144.32
+              },
+              "K2_T8": {
+                "K": 2,
+                "T": 8,
+                "ms_per_ex": 0.7759,
+                "tok_per_sec": 29644.8,
+                "flops_per_ex": 1483119616.0,
+                "gflops_per_ex": 1.4831,
+                "peak_vram_mb": 186.92
+              },
+              "K2_T16": {
+                "K": 2,
+                "T": 16,
+                "ms_per_ex": 1.3809,
+                "tok_per_sec": 16656.0,
+                "flops_per_ex": 2847046656.0,
+                "gflops_per_ex": 2.847,
+                "peak_vram_mb": 186.92
+              },
+              "K2_T64": {
+                "K": 2,
+                "T": 64,
+                "ms_per_ex": 5.2276,
+                "tok_per_sec": 4399.7,
+                "flops_per_ex": 11107218432.0,
+                "gflops_per_ex": 11.1072,
+                "peak_vram_mb": 190.92
+              }
+            }
+          }
+        }
+      }
+    },
+    "language_modeling": {
+      "ID256_B16": {
+        "batch_size": 16,
+        "seq_len": 256,
+        "models": {
+          "standard_iso_param": {
+            "non_embed_params": 3213568,
+            "runs": {
+              "K1_T1": {
+                "K": 1,
+                "T": 1,
+                "ms_per_ex": 0.3155,
+                "tok_per_sec": 811433.0,
+                "flops_per_ex": 2449473536.0,
+                "gflops_per_ex": 2.4495,
+                "peak_vram_mb": 201.3
+              }
+            }
+          },
+          "standard_iso_flop": {
+            "non_embed_params": 8033536,
+            "runs": {
+              "K1_T1": {
+                "K": 1,
+                "T": 1,
+                "ms_per_ex": 0.7568,
+                "tok_per_sec": 338288.6,
+                "flops_per_ex": 5318377472.0,
+                "gflops_per_ex": 5.3184,
+                "peak_vram_mb": 210.49
+              }
+            }
+          },
+          "huginn": {
+            "non_embed_params": 3249408,
+            "runs": {
+              "K1_T8": {
+                "K": 1,
+                "T": 8,
+                "ms_per_ex": 2.0629,
+                "tok_per_sec": 124094.3,
+                "flops_per_ex": 9453961216.0,
+                "gflops_per_ex": 9.454,
+                "peak_vram_mb": 205.37
+              },
+              "K1_T16": {
+                "K": 1,
+                "T": 16,
+                "ms_per_ex": 3.619,
+                "tok_per_sec": 70737.6,
+                "flops_per_ex": 17439916032.0,
+                "gflops_per_ex": 17.4399,
+                "peak_vram_mb": 205.37
+              }
+            }
+          },
+          "dual_stream": {
+            "non_embed_params": 3214592,
+            "runs": {
+              "K1_T8": {
+                "K": 1,
+                "T": 8,
+                "ms_per_ex": 1.4037,
+                "tok_per_sec": 182373.3,
+                "flops_per_ex": 11274289152.0,
+                "gflops_per_ex": 11.2743,
+                "peak_vram_mb": 223.3
+              },
+              "K1_T16": {
+                "K": 1,
+                "T": 16,
+                "ms_per_ex": 2.7324,
+                "tok_per_sec": 93692.1,
+                "flops_per_ex": 22011707392.0,
+                "gflops_per_ex": 22.0117,
+                "peak_vram_mb": 223.3
+              }
+            }
+          },
+          "hyper_delta_v23": {
+            "non_embed_params": 3267241,
+            "runs": {
+              "K1_T8": {
+                "K": 1,
+                "T": 8,
+                "ms_per_ex": 3.1136,
+                "tok_per_sec": 82219.3,
+                "flops_per_ex": 7093272576.0,
+                "gflops_per_ex": 7.0933,
+                "peak_vram_mb": 283.79
+              },
+              "K2_T4": {
+                "K": 2,
+                "T": 4,
+                "ms_per_ex": 2.5133,
+                "tok_per_sec": 101859.5,
+                "flops_per_ex": 8115044352.0,
+                "gflops_per_ex": 8.115,
+                "peak_vram_mb": 402.4
+              },
+              "K2_T8": {
+                "K": 2,
+                "T": 8,
+                "ms_per_ex": 3.8792,
+                "tok_per_sec": 65993.6,
+                "flops_per_ex": 13692207104.0,
+                "gflops_per_ex": 13.6922,
+                "peak_vram_mb": 402.4
+              },
+              "K2_T16": {
+                "K": 2,
+                "T": 16,
+                "ms_per_ex": 6.614,
+                "tok_per_sec": 38705.9,
+                "flops_per_ex": 24846532608.0,
+                "gflops_per_ex": 24.8465,
+                "peak_vram_mb": 402.4
+              }
+            }
+          }
+        }
+      },
+      "OOD512_B16": {
+        "batch_size": 16,
+        "seq_len": 512,
+        "models": {
+          "standard_iso_param": {
+            "non_embed_params": 3213568,
+            "runs": {
+              "K1_T1": {
+                "K": 1,
+                "T": 1,
+                "ms_per_ex": 0.3459,
+                "tok_per_sec": 1480124.0,
+                "flops_per_ex": 5435817984.0,
+                "gflops_per_ex": 5.4358,
+                "peak_vram_mb": 243.33
+              }
+            }
+          },
+          "standard_iso_flop": {
+            "non_embed_params": 8033536,
+            "runs": {
+              "K1_T1": {
+                "K": 1,
+                "T": 1,
+                "ms_per_ex": 0.8291,
+                "tok_per_sec": 617546.6,
+                "flops_per_ex": 11978932224.0,
+                "gflops_per_ex": 11.9789,
+                "peak_vram_mb": 252.52
+              }
+            }
+          },
+          "huginn": {
+            "non_embed_params": 3249408,
+            "runs": {
+              "K1_T8": {
+                "K": 1,
+                "T": 8,
+                "ms_per_ex": 2.0186,
+                "tok_per_sec": 253637.1,
+                "flops_per_ex": 21323841536.0,
+                "gflops_per_ex": 21.3238,
+                "peak_vram_mb": 251.4
+              },
+              "K1_T16": {
+                "K": 1,
+                "T": 16,
+                "ms_per_ex": 3.7559,
+                "tok_per_sec": 136319.5,
+                "flops_per_ex": 39443234816.0,
+                "gflops_per_ex": 39.4432,
+                "peak_vram_mb": 251.4
+              }
+            }
+          },
+          "dual_stream": {
+            "non_embed_params": 3214592,
+            "runs": {
+              "K1_T8": {
+                "K": 1,
+                "T": 8,
+                "ms_per_ex": 2.0117,
+                "tok_per_sec": 254516.4,
+                "flops_per_ex": 24159191040.0,
+                "gflops_per_ex": 24.1592,
+                "peak_vram_mb": 289.83
+              },
+              "K1_T16": {
+                "K": 1,
+                "T": 16,
+                "ms_per_ex": 3.9685,
+                "tok_per_sec": 129014.8,
+                "flops_per_ex": 47244640256.0,
+                "gflops_per_ex": 47.2446,
+                "peak_vram_mb": 289.83
+              }
+            }
+          },
+          "hyper_delta_v23": {
+            "non_embed_params": 3267241,
+            "runs": {
+              "K1_T8": {
+                "K": 1,
+                "T": 8,
+                "ms_per_ex": 3.3112,
+                "tok_per_sec": 154627.4,
+                "flops_per_ex": 14565556224.0,
+                "gflops_per_ex": 14.5656,
+                "peak_vram_mb": 413.05
+              },
+              "K2_T4": {
+                "K": 2,
+                "T": 4,
+                "ms_per_ex": 5.1633,
+                "tok_per_sec": 99160.5,
+                "flops_per_ex": 16678764544.0,
+                "gflops_per_ex": 16.6788,
+                "peak_vram_mb": 657.34
+              },
+              "K2_T8": {
+                "K": 2,
+                "T": 8,
+                "ms_per_ex": 8.03,
+                "tok_per_sec": 63760.9,
+                "flops_per_ex": 28007628800.0,
+                "gflops_per_ex": 28.0076,
+                "peak_vram_mb": 657.34
+              },
+              "K2_T16": {
+                "K": 2,
+                "T": 16,
+                "ms_per_ex": 13.7382,
+                "tok_per_sec": 37268.3,
+                "flops_per_ex": 50665357312.0,
+                "gflops_per_ex": 50.6654,
+                "peak_vram_mb": 657.34
+              }
+            }
+          }
+        }
+      },
+      "CTX1024_B8": {
+        "batch_size": 8,
+        "seq_len": 1024,
+        "models": {
+          "standard_iso_param": {
+            "non_embed_params": 3213568,
+            "runs": {
+              "K1_T1": {
+                "K": 1,
+                "T": 1,
+                "ms_per_ex": 0.7055,
+                "tok_per_sec": 1451381.9,
+                "flops_per_ex": 13019119616.0,
+                "gflops_per_ex": 13.0191,
+                "peak_vram_mb": 279.21
+              }
+            }
+          },
+          "standard_iso_flop": {
+            "non_embed_params": 8033536,
+            "runs": {
+              "K1_T1": {
+                "K": 1,
+                "T": 1,
+                "ms_per_ex": 1.658,
+                "tok_per_sec": 617594.7,
+                "flops_per_ex": 29326573568.0,
+                "gflops_per_ex": 29.3266,
+                "peak_vram_mb": 252.52
+              }
+            }
+          },
+          "huginn": {
+            "non_embed_params": 3249408,
+            "runs": {
+              "K1_T8": {
+                "K": 1,
+                "T": 8,
+                "ms_per_ex": 4.1146,
+                "tok_per_sec": 248870.9,
+                "flops_per_ex": 52311359488.0,
+                "gflops_per_ex": 52.3114,
+                "peak_vram_mb": 251.4
+              }
+            }
+          },
+          "dual_stream": {
+            "non_embed_params": 3214592,
+            "runs": {
+              "K1_T8": {
+                "K": 1,
+                "T": 8,
+                "ms_per_ex": 3.9816,
+                "tok_per_sec": 257181.5,
+                "flops_per_ex": 54760833024.0,
+                "gflops_per_ex": 54.7608,
+                "peak_vram_mb": 289.83
+              }
+            }
+          },
+          "hyper_delta_v23": {
+            "non_embed_params": 3267241,
+            "runs": {
+              "K1_T8": {
+                "K": 1,
+                "T": 8,
+                "ms_per_ex": 7.5276,
+                "tok_per_sec": 136032.3,
+                "flops_per_ex": 29327671296.0,
+                "gflops_per_ex": 29.3277,
+                "peak_vram_mb": 414.46
+              },
+              "K2_T8": {
+                "K": 2,
+                "T": 8,
+                "ms_per_ex": 15.2203,
+                "tok_per_sec": 67278.7,
+                "flops_per_ex": 56407785472.0,
+                "gflops_per_ex": 56.4078,
+                "peak_vram_mb": 661.4
+              }
+            }
+          }
+        }
+      },
+      "CTX2048_B4": {
+        "batch_size": 4,
+        "seq_len": 2048,
+        "models": {
+          "standard_iso_param": {
+            "non_embed_params": 3213568,
+            "runs": {
+              "K1_T1": {
+                "K": 1,
+                "T": 1,
+                "ms_per_ex": 1.5036,
+                "tok_per_sec": 1362074.0,
+                "flops_per_ex": 34628173824.0,
+                "gflops_per_ex": 34.6282,
+                "peak_vram_mb": 279.21
+              }
+            }
+          },
+          "standard_iso_flop": {
+            "non_embed_params": 8033536,
+            "runs": {
+              "K1_T1": {
+                "K": 1,
+                "T": 1,
+                "ms_per_ex": 3.5201,
+                "tok_per_sec": 581799.8,
+                "flops_per_ex": 80127983616.0,
+                "gflops_per_ex": 80.128,
+                "peak_vram_mb": 252.52
+              }
+            }
+          },
+          "huginn": {
+            "non_embed_params": 3249408,
+            "runs": {
+              "K1_T8": {
+                "K": 1,
+                "T": 8,
+                "ms_per_ex": 8.6128,
+                "tok_per_sec": 237785.4,
+                "flops_per_ex": 143277424640.0,
+                "gflops_per_ex": 143.2774,
+                "peak_vram_mb": 251.4
+              }
+            }
+          },
+          "dual_stream": {
+            "non_embed_params": 3214592,
+            "runs": {
+              "K1_T8": {
+                "K": 1,
+                "T": 8,
+                "ms_per_ex": 8.2387,
+                "tok_per_sec": 248584.4,
+                "flops_per_ex": 135291469824.0,
+                "gflops_per_ex": 135.2915,
+                "peak_vram_mb": 289.83
+              }
+            }
+          },
+          "hyper_delta_v23": {
+            "non_embed_params": 3267241,
+            "runs": {
+              "K1_T8": {
+                "K": 1,
+                "T": 8,
+                "ms_per_ex": 18.4303,
+                "tok_per_sec": 111121.6,
+                "flops_per_ex": 58927398912.0,
+                "gflops_per_ex": 58.9274,
+                "peak_vram_mb": 415.97
+              },
+              "K2_T8": {
+                "K": 2,
+                "T": 8,
+                "ms_per_ex": 30.645,
+                "tok_per_sec": 66829.9,
+                "flops_per_ex": 113359093760.0,
+                "gflops_per_ex": 113.3591,
+                "peak_vram_mb": 662.81
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,105 @@
+{
+  "schema_version": "1.0",
+  "generated_by": "bench-eng",
+  "verification_policy": "ALL reference metrics extracted strictly from official primary papers / arXiv LaTeX tables or EleutherAI lm-evaluation-harness reports (ZERO guessed values; unavailable metrics left null).",
+  "models": {
+    "GPT-2 Small (124M)": {
+      "params_total": "124M",
+      "train_tokens": "~10B (40GB WebText)",
+      "context_len": 1024,
+      "tokenizer": "GPT-2 BPE (50,257)",
+      "source": "Radford et al. 2019 (Table 3 for WikiText-2/103); EleutherAI lm-evaluation-harness zero-shot on openai-community/gpt2",
+      "metrics": {
+        "wikitext2_ppl": 29.41,
+        "wikitext103_ppl": 37.50,
+        "lambada_openai_acc": 32.6,
+        "lambada_openai_ppl": null,
+        "hellaswag_acc_norm": 31.1,
+        "piqa_acc": 62.9,
+        "arc_easy_acc": 43.8,
+        "arc_challenge_acc_norm": null,
+        "winogrande_acc": 51.6
+      },
+      "notes": "WikiText-2 (29.41) and WikiText-103 (37.50) are Radford et al. 2019 Table 3 word-level zero-shot PPL; zero-shot accuracy numbers are standard EleutherAI lm-evaluation-harness results on openai-community/gpt2."
+    },
+    "Pythia-160M": {
+      "params_total": "160M",
+      "train_tokens": "300B (The Pile)",
+      "context_len": 2048,
+      "tokenizer": "GPT-NeoX-20B (50,304)",
+      "source": "Gu & Dao 2023 (Mamba, arXiv:2312.00752, Table 3 table:downstream_zeroshot)",
+      "metrics": {
+        "wikitext2_ppl": null,
+        "wikitext103_ppl": null,
+        "lambada_openai_ppl": 38.10,
+        "lambada_openai_acc": 33.0,
+        "hellaswag_acc_norm": 30.2,
+        "piqa_acc": 61.4,
+        "arc_easy_acc": 43.2,
+        "arc_challenge_acc_norm": 24.1,
+        "winogrande_acc": 51.9,
+        "avg_6_acc": 40.6
+      },
+      "notes": "Exact verbatim Table 3 row from arXiv:2312.00752 (Pile val PPL = 29.64). Note: Peng et al. (arXiv:2305.13048, Tables 4-5) also reports Pythia-160M-deduped on an earlier harness: PIQA 62.68, HellaSwag 31.63, WinoGrande 52.01, ARC-e 45.12, LAMBADA 38.97 / 24.38 ppl."
+    },
+    "Mamba-130M": {
+      "params_total": "130M",
+      "train_tokens": "300B (The Pile)",
+      "context_len": 2048,
+      "tokenizer": "GPT-NeoX-20B (50,304)",
+      "source": "Gu & Dao 2023 (Mamba, arXiv:2312.00752, Table 3 table:downstream_zeroshot)",
+      "metrics": {
+        "wikitext2_ppl": null,
+        "wikitext103_ppl": null,
+        "lambada_openai_ppl": 16.07,
+        "lambada_openai_acc": 44.3,
+        "hellaswag_acc_norm": 35.3,
+        "piqa_acc": 64.5,
+        "arc_easy_acc": 48.0,
+        "arc_challenge_acc_norm": 24.3,
+        "winogrande_acc": 51.9,
+        "avg_6_acc": 44.7
+      },
+      "notes": "Exact verbatim Table 3 row from arXiv:2312.00752 (Pile val PPL = 10.56). Trained on 300B Pile tokens (120x more tokens than a 2.5B Chinchilla run)."
+    },
+    "RWKV-4-169M": {
+      "params_total": "169M",
+      "train_tokens": "330B (The Pile)",
+      "context_len": 1024,
+      "tokenizer": "GPT-NeoX-20B (50,277)",
+      "source": "Peng et al., EMNLP 2023 (RWKV, arXiv:2305.13048, tab:commonsense_reasoning_results & tab:opencloseqa)",
+      "metrics": {
+        "wikitext2_ppl": null,
+        "wikitext103_ppl": null,
+        "lambada_openai_ppl": 29.33,
+        "lambada_openai_acc": 32.99,
+        "hellaswag_acc_norm": 32.26,
+        "piqa_acc": 65.07,
+        "arc_easy_acc": 47.47,
+        "arc_challenge_acc_norm": 24.15,
+        "winogrande_acc": 50.83
+      },
+      "notes": "Exact verbatim Tables 4 & 5 rows from arXiv:2305.13048 main.tex (12L, d=768, 169.3M total params)."
+    },
+    "Hybrid H3-130M": {
+      "params_total": "130M",
+      "train_tokens": "300B (The Pile)",
+      "context_len": 2048,
+      "tokenizer": "GPT-2 BPE (50,257)",
+      "source": "Gu & Dao 2023 (Mamba, arXiv:2312.00752, Table 3 table:downstream_zeroshot)",
+      "metrics": {
+        "wikitext2_ppl": null,
+        "wikitext103_ppl": null,
+        "lambada_openai_ppl": 89.48,
+        "lambada_openai_acc": 25.77,
+        "hellaswag_acc_norm": 31.7,
+        "piqa_acc": 64.2,
+        "arc_easy_acc": 44.4,
+        "arc_challenge_acc_norm": 24.2,
+        "winogrande_acc": 50.6,
+        "avg_6_acc": 40.1
+      },
+      "notes": "Exact verbatim Table 3 row from arXiv:2312.00752."
+    }
+  }
+}

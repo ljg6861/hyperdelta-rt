@@ -1,0 +1,634 @@
+{
+  "timestamp_utc": "2026-12-29T17:52:39.391749+00:00",
+  "ckpt": "results/hyperdelta_125m/checkpoints/chinchilla125m_gpt2_125m_L2048_k1_lr4.0e-04_s42_best.pt",
+  "model_key": "gpt2_125m",
+  "meta": {
+    "model_key": "gpt2_125m",
+    "num_layers": 12,
+    "total_params": 170291968,
+    "non_embed_params": 125261696,
+    "ref_non_embed_params": 123876864,
+    "rel_diff_vs_ref": 0.011179101208115827,
+    "vocab_size": 50257,
+    "triton_scan_env": "1"
+  },
+  "eval_K": 1,
+  "tasks": [
+    "wikitext",
+    "lambada_openai",
+    "hellaswag",
+    "piqa",
+    "arc_easy",
+    "winogrande"
+  ],
+  "results_by_T": {
+    "1": {
+      "wikitext": {
+        "name": "wikitext",
+        "alias": "wikitext",
+        "sample_len": 62,
+        "word_perplexity,none": 68.7633380303976,
+        "word_perplexity_stderr,none": "N/A",
+        "byte_perplexity,none": 2.205946290775853,
+        "byte_perplexity_stderr,none": "N/A",
+        "bits_per_byte,none": 1.1413976653741669,
+        "bits_per_byte_stderr,none": "N/A"
+      },
+      "lambada_openai": {
+        "name": "lambada_openai",
+        "alias": "lambada_openai",
+        "sample_len": 5153,
+        "perplexity,none": 807.9479676042101,
+        "perplexity_stderr,none": 43.945653040602366,
+        "acc,none": 0.15524936929943722,
+        "acc_stderr,none": 0.005045349517428996
+      },
+      "hellaswag": {
+        "name": "hellaswag",
+        "alias": "hellaswag",
+        "sample_len": 10042,
+        "acc,none": 0.2673770165305716,
+        "acc_stderr,none": 0.0044168619191013135,
+        "acc_norm,none": 0.27145986855208126,
+        "acc_norm_stderr,none": 0.004438038583345241
+      },
+      "piqa": {
+        "name": "piqa",
+        "alias": "piqa",
+        "sample_len": 1838,
+        "acc,none": 0.5990206746463548,
+        "acc_stderr,none": 0.011434766962108364,
+        "acc_norm,none": 0.5875952121871599,
+        "acc_norm_stderr,none": 0.011485407152743092
+      },
+      "arc_easy": {
+        "name": "arc_easy",
+        "alias": "arc_easy",
+        "sample_len": 2376,
+        "acc,none": 0.4562289562289562,
+        "acc_stderr,none": 0.0102203943837221,
+        "acc_norm,none": 0.4057239057239057,
+        "acc_norm_stderr,none": 0.010075755540128987
+      },
+      "winogrande": {
+        "name": "winogrande",
+        "alias": "winogrande",
+        "sample_len": 1267,
+        "acc,none": 0.5240726124704025,
+        "acc_stderr,none": 0.014036189665395169
+      }
+    }
+  },
+  "wikitext103_by_T": {
+    "1": {
+      "token_ppl": 49.39917093581685,
+      "word_ppl": 97.53627635166002,
+      "bpb": 1.2378229935906562,
+      "n_tokens": 283287,
+      "n_words": 241211
+    }
+  },
+  "models": {
+    "hyper_delta_v23": {
+      "timestamp_utc": "2026-12-29T15:03:14.717778+00:00",
+      "ckpt": "results/hyperdelta_125m/checkpoints/chinchilla125m_hyper_delta_v23_L2048_k1_lr4.0e-04_s42_best.pt",
+      "model_key": "hyper_delta_v23",
+      "meta": {
+        "model_key": "hyper_delta_v23",
+        "num_layers": null,
+        "total_params": 200670767,
+        "non_embed_params": 123476015,
+        "ref_non_embed_params": 123876864,
+        "rel_diff_vs_ref": -0.003235866545669093,
+        "vocab_size": 50257,
+        "triton_scan_env": "1",
+        "k_train": 1,
+        "k_eval": 1,
+        "bookend_window": 512,
+        "ws_block_size": 64,
+        "d_w": 1152,
+        "n_ws_heads": 18,
+        "dh_w": 64
+      },
+      "eval_K": 1,
+      "tasks": [
+        "wikitext",
+        "lambada_openai",
+        "hellaswag",
+        "piqa",
+        "arc_easy",
+        "winogrande"
+      ],
+      "results_by_T": {
+        "1": {
+          "wikitext": {
+            "name": "wikitext",
+            "alias": "wikitext",
+            "sample_len": 62,
+            "word_perplexity,none": 74.10318778554925,
+            "word_perplexity_stderr,none": "N/A",
+            "byte_perplexity,none": 2.237014738403317,
+            "byte_perplexity_stderr,none": "N/A",
+            "bits_per_byte,none": 1.161574761516089,
+            "bits_per_byte_stderr,none": "N/A"
+          },
+          "lambada_openai": {
+            "name": "lambada_openai",
+            "alias": "lambada_openai",
+            "sample_len": 5153,
+            "perplexity,none": 762.2977096388512,
+            "perplexity_stderr,none": 41.76754313540692,
+            "acc,none": 0.15175625849019989,
+            "acc_stderr,none": 0.00499856921491381
+          },
+          "hellaswag": {
+            "name": "hellaswag",
+            "alias": "hellaswag",
+            "sample_len": 10042,
+            "acc,none": 0.2749452300338578,
+            "acc_stderr,none": 0.004455741817862,
+            "acc_norm,none": 0.2800238996215893,
+            "acc_norm_stderr,none": 0.004480929450281859
+          },
+          "piqa": {
+            "name": "piqa",
+            "alias": "piqa",
+            "sample_len": 1838,
+            "acc,none": 0.5946681175190425,
+            "acc_stderr,none": 0.011454816387346781,
+            "acc_norm,none": 0.5712731229597389,
+            "acc_norm_stderr,none": 0.0115466944357122
+          },
+          "arc_easy": {
+            "name": "arc_easy",
+            "alias": "arc_easy",
+            "sample_len": 2376,
+            "acc,none": 0.44402356902356904,
+            "acc_stderr,none": 0.010195285580784067,
+            "acc_norm,none": 0.4027777777777778,
+            "acc_norm_stderr,none": 0.010063960494989253
+          },
+          "winogrande": {
+            "name": "winogrande",
+            "alias": "winogrande",
+            "sample_len": 1267,
+            "acc,none": 0.49171270718232046,
+            "acc_stderr,none": 0.01405055532282417
+          }
+        },
+        "2": {
+          "wikitext": {
+            "name": "wikitext",
+            "alias": "wikitext",
+            "sample_len": 62,
+            "word_perplexity,none": 64.20548441996354,
+            "word_perplexity_stderr,none": "N/A",
+            "byte_perplexity,none": 2.177835251955506,
+            "byte_perplexity_stderr,none": "N/A",
+            "bits_per_byte,none": 1.1228948217423458,
+            "bits_per_byte_stderr,none": "N/A"
+          },
+          "lambada_openai": {
+            "name": "lambada_openai",
+            "alias": "lambada_openai",
+            "sample_len": 5153,
+            "perplexity,none": 425.64655698205047,
+            "perplexity_stderr,none": 22.468942243187527,
+            "acc,none": 0.18358237919658452,
+            "acc_stderr,none": 0.005393662337352624
+          },
+          "hellaswag": {
+            "name": "hellaswag",
+            "alias": "hellaswag",
+            "sample_len": 10042,
+            "acc,none": 0.273451503684525,
+            "acc_stderr,none": 0.004448196648383107,
+            "acc_norm,none": 0.2846046604262099,
+            "acc_norm_stderr,none": 0.004503037601847247
+          },
+          "piqa": {
+            "name": "piqa",
+            "alias": "piqa",
+            "sample_len": 1838,
+            "acc,none": 0.5924918389553863,
+            "acc_stderr,none": 0.01146449062565553,
+            "acc_norm,none": 0.5756256800870512,
+            "acc_norm_stderr,none": 0.011531612758871207
+          },
+          "arc_easy": {
+            "name": "arc_easy",
+            "alias": "arc_easy",
+            "sample_len": 2376,
+            "acc,none": 0.44865319865319864,
+            "acc_stderr,none": 0.01020554041461282,
+            "acc_norm,none": 0.4166666666666667,
+            "acc_norm_stderr,none": 0.010116282977781398
+          },
+          "winogrande": {
+            "name": "winogrande",
+            "alias": "winogrande",
+            "sample_len": 1267,
+            "acc,none": 0.5043409629044988,
+            "acc_stderr,none": 0.014051956064076884
+          }
+        },
+        "4": {
+          "wikitext": {
+            "name": "wikitext",
+            "alias": "wikitext",
+            "sample_len": 62,
+            "word_perplexity,none": 61.52231903112799,
+            "word_perplexity_stderr,none": "N/A",
+            "byte_perplexity,none": 2.160518837786036,
+            "byte_perplexity_stderr,none": "N/A",
+            "bits_per_byte,none": 1.1113778099889817,
+            "bits_per_byte_stderr,none": "N/A"
+          },
+          "lambada_openai": {
+            "name": "lambada_openai",
+            "alias": "lambada_openai",
+            "sample_len": 5153,
+            "perplexity,none": 334.636489445961,
+            "perplexity_stderr,none": 17.470986063158968,
+            "acc,none": 0.19813700756840674,
+            "acc_stderr,none": 0.0055532210066036435
+          },
+          "hellaswag": {
+            "name": "hellaswag",
+            "alias": "hellaswag",
+            "sample_len": 10042,
+            "acc,none": 0.27375024895439154,
+            "acc_stderr,none": 0.004449710700861623,
+            "acc_norm,none": 0.28500298745269864,
+            "acc_norm_stderr,none": 0.004504932999736166
+          },
+          "piqa": {
+            "name": "piqa",
+            "alias": "piqa",
+            "sample_len": 1838,
+            "acc,none": 0.5952121871599565,
+            "acc_stderr,none": 0.011452361375057018,
+            "acc_norm,none": 0.5718171926006529,
+            "acc_norm_stderr,none": 0.011544859155318712
+          },
+          "arc_easy": {
+            "name": "arc_easy",
+            "alias": "arc_easy",
+            "sample_len": 2376,
+            "acc,none": 0.4494949494949495,
+            "acc_stderr,none": 0.010207308833916014,
+            "acc_norm,none": 0.4154040404040404,
+            "acc_norm_stderr,none": 0.010111869494911491
+          },
+          "winogrande": {
+            "name": "winogrande",
+            "alias": "winogrande",
+            "sample_len": 1267,
+            "acc,none": 0.4988161010260458,
+            "acc_stderr,none": 0.014052446290528871
+          }
+        },
+        "8": {
+          "wikitext": {
+            "name": "wikitext",
+            "alias": "wikitext",
+            "sample_len": 62,
+            "word_perplexity,none": 61.3063112612984,
+            "word_perplexity_stderr,none": "N/A",
+            "byte_perplexity,none": 2.15909824808392,
+            "byte_perplexity_stderr,none": "N/A",
+            "bits_per_byte,none": 1.1104288935681388,
+            "bits_per_byte_stderr,none": "N/A"
+          },
+          "lambada_openai": {
+            "name": "lambada_openai",
+            "alias": "lambada_openai",
+            "sample_len": 5153,
+            "perplexity,none": 320.1195590151039,
+            "perplexity_stderr,none": 16.616197905170516,
+            "acc,none": 0.2010479332427712,
+            "acc_stderr,none": 0.005583702121627811
+          },
+          "hellaswag": {
+            "name": "hellaswag",
+            "alias": "hellaswag",
+            "sample_len": 10042,
+            "acc,none": 0.2748456482772356,
+            "acc_stderr,none": 0.004455240755811293,
+            "acc_norm,none": 0.286795459071898,
+            "acc_norm_stderr,none": 0.004513409114984252
+          },
+          "piqa": {
+            "name": "piqa",
+            "alias": "piqa",
+            "sample_len": 1838,
+            "acc,none": 0.6006528835690969,
+            "acc_stderr,none": 0.011427006685027132,
+            "acc_norm,none": 0.5745375408052231,
+            "acc_norm_stderr,none": 0.011535468840824452
+          },
+          "arc_easy": {
+            "name": "arc_easy",
+            "alias": "arc_easy",
+            "sample_len": 2376,
+            "acc,none": 0.4494949494949495,
+            "acc_stderr,none": 0.010207308833916014,
+            "acc_norm,none": 0.4166666666666667,
+            "acc_norm_stderr,none": 0.010116282977781398
+          },
+          "winogrande": {
+            "name": "winogrande",
+            "alias": "winogrande",
+            "sample_len": 1267,
+            "acc,none": 0.494869771112865,
+            "acc_stderr,none": 0.014051745961790525
+          }
+        },
+        "16": {
+          "wikitext": {
+            "name": "wikitext",
+            "alias": "wikitext",
+            "sample_len": 62,
+            "word_perplexity,none": 61.57783789564843,
+            "word_perplexity_stderr,none": "N/A",
+            "byte_perplexity,none": 2.160883306199077,
+            "byte_perplexity_stderr,none": "N/A",
+            "bits_per_byte,none": 1.111621164694599,
+            "bits_per_byte_stderr,none": "N/A"
+          },
+          "lambada_openai": {
+            "name": "lambada_openai",
+            "alias": "lambada_openai",
+            "sample_len": 5153,
+            "perplexity,none": 329.6353865206532,
+            "perplexity_stderr,none": 17.016646322933013,
+            "acc,none": 0.19580826702891518,
+            "acc_stderr,none": 0.00552850092827925
+          },
+          "hellaswag": {
+            "name": "hellaswag",
+            "alias": "hellaswag",
+            "sample_len": 10042,
+            "acc,none": 0.27375024895439154,
+            "acc_stderr,none": 0.004449710700861623,
+            "acc_norm,none": 0.2862975502887871,
+            "acc_norm_stderr,none": 0.00451106335127869
+          },
+          "piqa": {
+            "name": "piqa",
+            "alias": "piqa",
+            "sample_len": 1838,
+            "acc,none": 0.6017410228509249,
+            "acc_stderr,none": 0.011421759697789035,
+            "acc_norm,none": 0.5745375408052231,
+            "acc_norm_stderr,none": 0.011535468840824452
+          },
+          "arc_easy": {
+            "name": "arc_easy",
+            "alias": "arc_easy",
+            "sample_len": 2376,
+            "acc,none": 0.44654882154882153,
+            "acc_stderr,none": 0.010200990076245286,
+            "acc_norm,none": 0.41624579124579125,
+            "acc_norm_stderr,none": 0.010114819404500796
+          },
+          "winogrande": {
+            "name": "winogrande",
+            "alias": "winogrande",
+            "sample_len": 1267,
+            "acc,none": 0.5122336227308603,
+            "acc_stderr,none": 0.014048278820405729
+          }
+        }
+      },
+      "wikitext103_by_T": {
+        "1": {
+          "token_ppl": 57.773525928967956,
+          "word_ppl": 117.22997518379289,
+          "bpb": 1.2875262413187905,
+          "n_tokens": 283287,
+          "n_words": 241211
+        },
+        "2": {
+          "token_ppl": 48.43831644845009,
+          "word_ppl": 95.31198182825656,
+          "bpb": 1.2315885511573685,
+          "n_tokens": 283287,
+          "n_words": 241211
+        },
+        "4": {
+          "token_ppl": 46.3792052166744,
+          "word_ppl": 90.57135992888418,
+          "bpb": 1.2178008831207676,
+          "n_tokens": 283287,
+          "n_words": 241211
+        },
+        "8": {
+          "token_ppl": 46.325866823081526,
+          "word_ppl": 90.44904105431334,
+          "bpb": 1.2174356519730545,
+          "n_tokens": 283287,
+          "n_words": 241211
+        },
+        "16": {
+          "token_ppl": 46.77915340091725,
+          "word_ppl": 91.48932593749421,
+          "bpb": 1.2205261930203815,
+          "n_tokens": 283287,
+          "n_words": 241211
+        }
+      }
+    },
+    "gpt2_125m": {
+      "timestamp_utc": "2026-12-29T17:52:39.391749+00:00",
+      "ckpt": "results/hyperdelta_125m/checkpoints/chinchilla125m_gpt2_125m_L2048_k1_lr4.0e-04_s42_best.pt",
+      "model_key": "gpt2_125m",
+      "meta": {
+        "model_key": "gpt2_125m",
+        "num_layers": 12,
+        "total_params": 170291968,
+        "non_embed_params": 125261696,
+        "ref_non_embed_params": 123876864,
+        "rel_diff_vs_ref": 0.011179101208115827,
+        "vocab_size": 50257,
+        "triton_scan_env": "1"
+      },
+      "eval_K": 1,
+      "tasks": [
+        "wikitext",
+        "lambada_openai",
+        "hellaswag",
+        "piqa",
+        "arc_easy",
+        "winogrande"
+      ],
+      "results_by_T": {
+        "1": {
+          "wikitext": {
+            "name": "wikitext",
+            "alias": "wikitext",
+            "sample_len": 62,
+            "word_perplexity,none": 68.7633380303976,
+            "word_perplexity_stderr,none": "N/A",
+            "byte_perplexity,none": 2.205946290775853,
+            "byte_perplexity_stderr,none": "N/A",
+            "bits_per_byte,none": 1.1413976653741669,
+            "bits_per_byte_stderr,none": "N/A"
+          },
+          "lambada_openai": {
+            "name": "lambada_openai",
+            "alias": "lambada_openai",
+            "sample_len": 5153,
+            "perplexity,none": 807.9479676042101,
+            "perplexity_stderr,none": 43.945653040602366,
+            "acc,none": 0.15524936929943722,
+            "acc_stderr,none": 0.005045349517428996
+          },
+          "hellaswag": {
+            "name": "hellaswag",
+            "alias": "hellaswag",
+            "sample_len": 10042,
+            "acc,none": 0.2673770165305716,
+            "acc_stderr,none": 0.0044168619191013135,
+            "acc_norm,none": 0.27145986855208126,
+            "acc_norm_stderr,none": 0.004438038583345241
+          },
+          "piqa": {
+            "name": "piqa",
+            "alias": "piqa",
+            "sample_len": 1838,
+            "acc,none": 0.5990206746463548,
+            "acc_stderr,none": 0.011434766962108364,
+            "acc_norm,none": 0.5875952121871599,
+            "acc_norm_stderr,none": 0.011485407152743092
+          },
+          "arc_easy": {
+            "name": "arc_easy",
+            "alias": "arc_easy",
+            "sample_len": 2376,
+            "acc,none": 0.4562289562289562,
+            "acc_stderr,none": 0.0102203943837221,
+            "acc_norm,none": 0.4057239057239057,
+            "acc_norm_stderr,none": 0.010075755540128987
+          },
+          "winogrande": {
+            "name": "winogrande",
+            "alias": "winogrande",
+            "sample_len": 1267,
+            "acc,none": 0.5240726124704025,
+            "acc_stderr,none": 0.014036189665395169
+          }
+        }
+      },
+      "wikitext103_by_T": {
+        "1": {
+          "token_ppl": 49.39917093581685,
+          "word_ppl": 97.53627635166002,
+          "bpb": 1.2378229935906562,
+          "n_tokens": 283287,
+          "n_words": 241211
+        }
+      }
+    }
+  },
+  "published_references": {
+    "GPT-2 Small (124M)": {
+      "params_total": "124M",
+      "train_tokens": "~10B (40GB WebText)",
+      "context_len": 1024,
+      "tokenizer": "GPT-2 BPE (50,257)",
+      "source": "Radford et al. 2019 (Table 3 for WikiText-2/103); EleutherAI lm-evaluation-harness zero-shot on openai-community/gpt2",
+      "metrics": {
+        "wikitext2_ppl": 29.41,
+        "wikitext103_ppl": 37.5,
+        "lambada_openai_acc": 32.6,
+        "lambada_openai_ppl": null,
+        "hellaswag_acc_norm": 31.1,
+        "piqa_acc": 62.9,
+        "arc_easy_acc": 43.8,
+        "arc_challenge_acc_norm": null,
+        "winogrande_acc": 51.6
+      },
+      "notes": "WikiText-2 (29.41) and WikiText-103 (37.50) are Radford et al. 2019 Table 3 word-level zero-shot PPL; zero-shot accuracy numbers are standard EleutherAI lm-evaluation-harness results on openai-community/gpt2."
+    },
+    "Pythia-160M": {
+      "params_total": "160M",
+      "train_tokens": "300B (The Pile)",
+      "context_len": 2048,
+      "tokenizer": "GPT-NeoX-20B (50,304)",
+      "source": "Gu & Dao 2023 (Mamba, arXiv:2312.00752, Table 3 table:downstream_zeroshot)",
+      "metrics": {
+        "wikitext2_ppl": null,
+        "wikitext103_ppl": null,
+        "lambada_openai_ppl": 38.1,
+        "lambada_openai_acc": 33.0,
+        "hellaswag_acc_norm": 30.2,
+        "piqa_acc": 61.4,
+        "arc_easy_acc": 43.2,
+        "arc_challenge_acc_norm": 24.1,
+        "winogrande_acc": 51.9,
+        "avg_6_acc": 40.6
+      },
+      "notes": "Exact verbatim Table 3 row from arXiv:2312.00752 (Pile val PPL = 29.64). Note: Peng et al. (arXiv:2305.13048, Tables 4-5) also reports Pythia-160M-deduped on an earlier harness: PIQA 62.68, HellaSwag 31.63, WinoGrande 52.01, ARC-e 45.12, LAMBADA 38.97 / 24.38 ppl."
+    },
+    "Mamba-130M": {
+      "params_total": "130M",
+      "train_tokens": "300B (The Pile)",
+      "context_len": 2048,
+      "tokenizer": "GPT-NeoX-20B (50,304)",
+      "source": "Gu & Dao 2023 (Mamba, arXiv:2312.00752, Table 3 table:downstream_zeroshot)",
+      "metrics": {
+        "wikitext2_ppl": null,
+        "wikitext103_ppl": null,
+        "lambada_openai_ppl": 16.07,
+        "lambada_openai_acc": 44.3,
+        "hellaswag_acc_norm": 35.3,
+        "piqa_acc": 64.5,
+        "arc_easy_acc": 48.0,
+        "arc_challenge_acc_norm": 24.3,
+        "winogrande_acc": 51.9,
+        "avg_6_acc": 44.7
+      },
+      "notes": "Exact verbatim Table 3 row from arXiv:2312.00752 (Pile val PPL = 10.56). Trained on 300B Pile tokens (120x more tokens than a 2.5B Chinchilla run)."
+    },
+    "RWKV-4-169M": {
+      "params_total": "169M",
+      "train_tokens": "330B (The Pile)",
+      "context_len": 1024,
+      "tokenizer": "GPT-NeoX-20B (50,277)",
+      "source": "Peng et al., EMNLP 2023 (RWKV, arXiv:2305.13048, tab:commonsense_reasoning_results & tab:opencloseqa)",
+      "metrics": {
+        "wikitext2_ppl": null,
+        "wikitext103_ppl": null,
+        "lambada_openai_ppl": 29.33,
+        "lambada_openai_acc": 32.99,
+        "hellaswag_acc_norm": 32.26,
+        "piqa_acc": 65.07,
+        "arc_easy_acc": 47.47,
+        "arc_challenge_acc_norm": 24.15,
+        "winogrande_acc": 50.83
+      },
+      "notes": "Exact verbatim Tables 4 & 5 rows from arXiv:2305.13048 main.tex (12L, d=768, 169.3M total params)."
+    },
+    "Hybrid H3-130M": {
+      "params_total": "130M",
+      "train_tokens": "300B (The Pile)",
+      "context_len": 2048,
+      "tokenizer": "GPT-2 BPE (50,257)",
+      "source": "Gu & Dao 2023 (Mamba, arXiv:2312.00752, Table 3 table:downstream_zeroshot)",
+      "metrics": {
+        "wikitext2_ppl": null,
+        "wikitext103_ppl": null,
+        "lambada_openai_ppl": 89.48,
+        "lambada_openai_acc": 25.77,
+        "hellaswag_acc_norm": 31.7,
+        "piqa_acc": 64.2,
+        "arc_easy_acc": 44.4,
+        "arc_challenge_acc_norm": 24.2,
+        "winogrande_acc": 50.6,
+        "avg_6_acc": 40.1
+      },
+      "notes": "Exact verbatim Table 3 row from arXiv:2312.00752."
+    }
+  }
+}
