@@ -30,7 +30,7 @@ DEFAULT_INCLUDE_PATHS: Tuple[str, ...] = (
     "data/lm",
     "data/graph",
     "data/sudoku9x9",
-    "data/public_viral/maze30",
+    "data/reasoning_benchmarks/maze30",
 )
 
 EXCLUDE_DIR_NAMES = {
@@ -175,8 +175,8 @@ def verify_bundle(bundle_path: Path) -> None:
         "src/trainer.py",
         "src/benchmarks/sudoku9x9.py",
         "src/benchmarks/frontier_lm.py",
-        "src/benchmarks/public_viral.py",
-        "scripts/run_public_viral.py",
+        "src/benchmarks/reasoning_grids.py",
+        "scripts/run_reasoning_benchmarks.py",
         "src/models/hyper_delta_v23.py",
         "docs/EVAL_PROTOCOL.md",
     ):

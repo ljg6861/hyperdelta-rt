@@ -16,7 +16,7 @@ from src.benchmarks.public_sota_suite import (
     build_chomsky_splits,
     build_mqar_splits,
 )
-from src.benchmarks.public_viral import build_maze30_splits, build_sudoku_extreme_splits
+from src.benchmarks.reasoning_grids import build_maze30_splits, build_sudoku_extreme_splits
 from src.benchmarks.s5_group import build_s5_splits
 from src.benchmarks.sudoku9x9 import build_sudoku9_splits
 

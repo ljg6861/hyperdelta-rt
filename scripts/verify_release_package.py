@@ -40,7 +40,9 @@ REQUIRED_FILES: Tuple[str, ...] = (
     ".gitignore",
     "huggingface/HyperDelta-125M/README.md",
     "huggingface/HyperDelta-7.2M-Sudoku/README.md",
+    "analysis/figures/fig6_frontier_and_benchmarks.png",
     "analysis/figures/fig7_path_a_paradigm_breakthrough.png",
+    "analysis/figures/fig8_latent_alphazero_rsi.png",
 )
 
 REQUIRED_GITIGNORE_PATTERNS: Tuple[str, ...] = (

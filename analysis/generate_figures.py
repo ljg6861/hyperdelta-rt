@@ -8,14 +8,15 @@ Dynamically ingests all canonical S=3 (`dataset_seed=42`, seeds `42, 137, 2025`)
   - `results/gen4_hdv23_compositional_math_carry_extreme_extrap.json` (3-seed v2.3 12d..64d zero-CoT carry)
   - `results/pillar5_mechanistic_proofs.json` (native `hdv23_*` & `hdv22_*` Pillar 5 causal, Law #7 Lyapunov, halting & symmetry proofs)
 
-Renders 7 crisp 300-DPI publication figures into `analysis/figures/`:
+Renders 8 crisp 300-DPI publication figures into `analysis/figures/`:
   1. `fig1_ood_dominance.png`                — Canonical S=3 multi-domain OOD dominance (`v2.3` + `v2.2`) & `3M -> 13M` LM scaling
   2. `fig2_2d_scaling_pareto.png`            — Canonical S=3 `v2.3` 2D (K, T) scaling, FLOP Pareto & solo same-GPU L4 Latency Pareto
   3. `fig3_carry_extrapolation.png`          — S=3 4..64d (16x) Zero-CoT extrapolation (`v2.3 s137=93%`, `v2.2 S=3=64.3%`) & RoPE cure
   4. `fig4_ablation_necessity.png`           — Leave-One-Out 15-bar necessity chart (incl. Law #7 Lyapunov −81.2%, S5 β≤1 & Coda halves)
   5. `fig5_pillar5_mechanistic.png`          — 3-panel native `HyperDelta-RT v2.3` 2-seed (`s42` + `s137`) Pillar 5 mechanistic proofs
-  6. `fig6_frontier_and_viral.png`           — 3-panel Frontier `50M/125M` `FineWeb-Edu` (`1K→4K`), `O(1)` KV-Cache & `sudoku-extreme`
+  6. `fig6_frontier_and_benchmarks.png`      — 3-panel Frontier `50M/125M` `FineWeb-Edu` (`1K→4K`), `O(1)` KV-Cache & External Benchmarks
   7. `fig7_path_a_paradigm_breakthrough.png` — Path A Triton vs FA2 (`1K→64K`), `1.0B` `HyperDelta-125M` `lm-eval` & `74.98%` `N=10k` Sudoku
+  8. `fig8_latent_alphazero_rsi.png`         — Latent AlphaZero Bounded RSI (`R0→R6`): `74.98%→91.50%` (`N=10k`) at `1.62×` fewer FLOPs
 
 Strictly CPU-only (matplotlib Agg, zero GPU usage).
 """
@@ -1496,11 +1497,11 @@ def render_fig5_pillar5_mechanistic(pillar5_path: Path, results_dir: Path, out_p
 
 
 # ---------------------------------------------------------------------------
-# Figure 6: Frontier 50M & 125M FineWeb-Edu, O(1) KV-Cache & Public Viral Sudoku
+# Figure 6: Frontier 50M & 125M FineWeb-Edu, O(1) KV-Cache & External Benchmarks
 # ---------------------------------------------------------------------------
-def render_fig6_frontier_and_viral(results_dir: Path, out_path: Path, dpi: int) -> None:
+def render_fig6_frontier_and_benchmarks(results_dir: Path, out_path: Path, dpi: int) -> None:
     f_dir = results_dir / "frontier"
-    v_dir = results_dir / "public_viral"
+    b_dir = results_dir / "reasoning_benchmarks"
 
     def _load_frontier(fname: str) -> Optional[Dict[str, Any]]:
         p = f_dir / fname
@@ -1523,7 +1524,7 @@ def render_fig6_frontier_and_viral(results_dir: Path, out_path: Path, dpi: int) 
 
     fig, axes = plt.subplots(1, 3, figsize=(19.0, 5.9))
     fig.suptitle(
-        "Frontier Scale-Up (50M & 125M GPT-2 Small FineWeb-Edu, 0.0% 16-Gram Overlap), Exact O(1) KV-Cache & Public Viral Sudoku-Extreme",
+        "Frontier Scale-Up (50M & 125M GPT-2 Small FineWeb-Edu, 0.0% 16-Gram Overlap), Exact O(1) KV-Cache & External Reasoning Benchmarks",
         y=1.01,
     )
 
@@ -1635,26 +1636,26 @@ def render_fig6_frontier_and_viral(results_dir: Path, out_path: Path, dpi: int) 
     ax.set_ylim(2.2, 9500)
     ax.legend(loc="upper left", fontsize=6.2, frameon=True, framealpha=0.94)
 
-    # --- Panel C: Public Viral sapientinc/sudoku-extreme Full Progression + Track A Callout (#495, #552, #562) ---
+    # --- Panel C: External Reasoning Benchmarks sapientinc/sudoku-extreme Progression + Track A Callout ---
     ax = axes[2]
     hd13_em = 25.95
     hug13_em = 47.45
     hd7_2_64, hd7_2_256, hd7_16_256 = 50.05, 56.40, 62.50
     hd7_r20 = 52.5
 
-    p_v23_13 = v_dir / "viral_aug_sudoku_extreme_13m_hyper_delta_v23_2d_grid.jsonl"
+    p_v23_13 = b_dir / "bench_aug_sudoku_extreme_13m_hyper_delta_v23_2d_grid.jsonl"
     if p_v23_13.exists():
         sc13 = json.loads(p_v23_13.read_text(encoding="utf-8").splitlines()[-1])
         best13 = max(sc13.get("grid_2d", []), key=lambda c: c.get("exact_match", 0.0), default=None)
         if best13:
             hd13_em = float(best13["exact_match"]) * 100.0
 
-    p_hug_v = v_dir / "viral_aug_sudoku_extreme_13m_huginn.jsonl"
+    p_hug_v = b_dir / "bench_aug_sudoku_extreme_13m_huginn.jsonl"
     if p_hug_v.exists():
         rh = json.loads(p_hug_v.read_text(encoding="utf-8").splitlines()[-1])
         hug13_em = max(float(v["acc"]) * 100.0 for v in rh["eval"]["ood_by_T"].values())
 
-    p_v23_7m = v_dir / "viral_v23_trm7m_aug_sudoku_extreme_7m_hyper_delta_v23_2d_grid.jsonl"
+    p_v23_7m = b_dir / "bench_v23_trm7m_aug_sudoku_extreme_7m_hyper_delta_v23_2d_grid.jsonl"
     if p_v23_7m.exists():
         sc7 = json.loads(p_v23_7m.read_text(encoding="utf-8").splitlines()[-1])
         for c in sc7.get("grid_2d", []):
@@ -1687,7 +1688,7 @@ def render_fig6_frontier_and_viral(results_dir: Path, out_path: Path, dpi: int) 
                 v_best = r.get("ood_acc_best_T", r.get("best_ood_acc", 0.8457))
                 chom_par = float(v_best) * (100.0 if float(v_best) <= 1.0 else 1.0)
 
-    viral_rows = [
+    bench_rows = [
         ("Std-13M / Claude 3.7 /\nDeepSeek-R1 / o3-mini", 0.0, "#B03A2E", "0.0% (0-code CoT / Std)", False, False),
         ("13M 1D HD-v2.3 [AUG]\n(4,32)/(16,32)", hd13_em, PALETTE["hdv21"], f"{hd13_em:.2f}% (1D raster)", False, False),
         ("13M Huginn [AUG]\nDense 81×81, T=64", hug13_em, PALETTE["huginn"], f"{hug13_em:.2f}% (72.7 GF)", False, False),
@@ -1698,16 +1699,16 @@ def render_fig6_frontier_and_viral(results_dir: Path, out_path: Path, dpi: int) 
         ("TRM 7M (Publ. Ref)\n60k epochs", 87.4, "#7D3C98", "87.4% (Jolicoeur-M. 2025)", True, False),
     ]
 
-    yc = np.arange(len(viral_rows))
+    yc = np.arange(len(bench_rows))
     bars_v = ax.barh(
         yc,
-        [r[1] for r in viral_rows],
-        color=[r[2] for r in viral_rows],
+        [r[1] for r in bench_rows],
+        color=[r[2] for r in bench_rows],
         height=0.64,
         edgecolor="white",
         linewidth=0.7,
     )
-    for b, r in zip(bars_v, viral_rows):
+    for b, r in zip(bars_v, bench_rows):
         if r[4]:
             b.set_hatch("///")
             b.set_alpha(0.65)
@@ -1741,7 +1742,7 @@ def render_fig6_frontier_and_viral(results_dir: Path, out_path: Path, dpi: int) 
     )
 
     ax.set_yticks(yc)
-    ax.set_yticklabels([r[0] for r in viral_rows], fontsize=7.0)
+    ax.set_yticklabels([r[0] for r in bench_rows], fontsize=7.0)
     ax.set_xlabel("sapientinc/sudoku-extreme Exact Match (%, N=2,000, 100% 27-Unit Valid)")
     ax.set_title("C. Public Leaderboards: 7.2M 2D Sudoku (62.5%) & Track A")
     ax.set_xlim(0, 152)
@@ -1758,24 +1759,24 @@ def render_fig6_frontier_and_viral(results_dir: Path, out_path: Path, dpi: int) 
 def render_fig7_path_a_paradigm_breakthrough(results_dir: Path, out_path: Path, dpi: int) -> None:
     """Render 3-column (6-subpanel) publication figure of Path A + 74.98% N=10k Sudoku-Extreme."""
     hd_dir = results_dir / "hyperdelta_125m"
-    v_dir = results_dir / "public_viral"
+    b_dir = results_dir / "reasoning_benchmarks"
 
     triton_bench = json.loads((hd_dir / "triton_vs_flashattn_bench.json").read_text(encoding="utf-8"))
     lm_eval = json.loads((hd_dir / "lm_eval_results.json").read_text(encoding="utf-8"))
     ch_hd = json.loads((hd_dir / "chinchilla125m_hyper_delta_v23.jsonl").read_text(encoding="utf-8").splitlines()[-1])
     ch_gp = json.loads((hd_dir / "chinchilla125m_gpt2_125m.jsonl").read_text(encoding="utf-8").splitlines()[-1])
     sud10k = json.loads(
-        (v_dir / "viral_v23_trm7m_sota_step10k_10k_aug_sudoku_extreme_7m_hyper_delta_v23_2d_grid.jsonl")
+        (b_dir / "bench_v23_trm7m_sota_step10k_10k_aug_sudoku_extreme_7m_hyper_delta_v23_2d_grid.jsonl")
         .read_text(encoding="utf-8")
         .splitlines()[-1]
     )
     sud2k_halt = json.loads(
-        (v_dir / "viral_v23_trm7m_sota_step10k_2k_halt_aug_sudoku_extreme_7m_hyper_delta_v23_2d_grid.jsonl")
+        (b_dir / "bench_v23_trm7m_sota_step10k_2k_halt_aug_sudoku_extreme_7m_hyper_delta_v23_2d_grid.jsonl")
         .read_text(encoding="utf-8")
         .splitlines()[-1]
     )
     sud2k_fix = json.loads(
-        (v_dir / "viral_v23_trm7m_sota_step10k_2k_aug_sudoku_extreme_7m_hyper_delta_v23_2d_grid.jsonl")
+        (b_dir / "bench_v23_trm7m_sota_step10k_2k_aug_sudoku_extreme_7m_hyper_delta_v23_2d_grid.jsonl")
         .read_text(encoding="utf-8")
         .splitlines()[-1]
     )
@@ -2138,10 +2139,272 @@ def render_fig7_path_a_paradigm_breakthrough(results_dir: Path, out_path: Path, 
 
 
 # ---------------------------------------------------------------------------
+# Figure 8: Latent AlphaZero Bounded Recursive Self-Improvement (74.98% -> 91.50%)
+# ---------------------------------------------------------------------------
+def render_fig8_latent_alphazero_rsi(results_dir: Path, out_path: Path, dpi: int) -> None:
+    """Render 3-column (4-subpanel) publication figure of Latent AlphaZero Bounded RSI (Rounds 0 -> 6)."""
+    b_dir = results_dir / "reasoning_benchmarks"
+    summary_path = b_dir / "latent_alphazero_rsi_summary.jsonl"
+    r0_10k_path = b_dir / "bench_v23_trm7m_sota_step10k_10k_aug_sudoku_extreme_7m_hyper_delta_v23_2d_grid.jsonl"
+
+    rows = [json.loads(ln) for ln in summary_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    r0_10k_rec = json.loads(r0_10k_path.read_text(encoding="utf-8").splitlines()[-1])
+
+    by_stage = {r.get("stage"): r for r in rows}
+    rd_order = ["round_0_anchor", "round_1", "round_2", "round_3", "round_4", "round_5", "consolidation_25k_pool"]
+    rd_rows = [by_stage[k] for k in rd_order if k in by_stage]
+    final_r5_10k = by_stage["final_10k"]
+    r6_rec = by_stage["consolidation_25k_pool"]
+
+    fig = plt.figure(figsize=(19.8, 7.6))
+    gs = fig.add_gridspec(2, 3, width_ratios=[1.12, 1.05, 1.08], height_ratios=[1.0, 1.0], hspace=0.40, wspace=0.28)
+    fig.suptitle(
+        "Latent AlphaZero Bounded Recursive Self-Improvement (7.20M HyperDelta-RT v2.3): 74.98% → 91.50% on Official N=10,000 Sudoku-Extreme (Zero Extra Human Labels, Zero CoT)",
+        y=0.985,
+        fontsize=12.6,
+        fontweight="bold",
+    )
+
+    # =========================================================================
+    # PANEL A (Col 0, Full Height): Round 0 -> 6 Zero-Label Self-Play Surge
+    # =========================================================================
+    ax_a = fig.add_subplot(gs[:, 0])
+    xs = np.arange(len(rd_rows))
+    x_lbls = [
+        "R0\n(1.0k)",
+        "R1\n(3.9k)",
+        "R2\n(9.0k)",
+        "R3\n(14.1k)",
+        "R4*\n(19.5k)",
+        "R5*\n(24.9k)",
+        "R6\n(Consol.)",
+    ]
+
+    fast_2k = [float(r["fast_k2_t32_em"]) * 100.0 for r in rd_rows]
+    deep_2k = [float(r["deep_k16_em"]) * 100.0 for r in rd_rows]
+    em10_x = [0, 5, 6]
+    em10_y = [
+        float(by_stage["round_0_anchor"]["eval_10k_em"]) * 100.0,
+        float(final_r5_10k["eval_10k_em"]) * 100.0,
+        float(r6_rec["eval_10k_em"]) * 100.0,
+    ]
+    fast10_r6 = float(r6_rec["eval_10k_fast_k2_t32_em"]) * 100.0
+
+    ax_a.axhline(87.4, color="#7D3C98", linestyle="--", lw=1.8, zorder=3, label="TRM 7M #1 Ref (87.4%, strict 1k full test)")
+    ax_a.axhline(55.0, color="#C0392B", linestyle=":", lw=1.7, zorder=3, label="HRM 27M Ref (55.0%, 3.75× more params)")
+
+    ax_a.plot(xs, fast_2k, color=PALETTE["ortho"], marker="s", lw=2.3, ms=5.8, zorder=6, label="N=2k Fast (K=2, T=32): 43.9% → 67.2% (+23.3pp)")
+    ax_a.plot(xs, deep_2k, color=PALETTE["hdv22"], marker="o", lw=2.5, ms=6.2, zorder=7, label="N=2k Deep Halt (K=16): 73.7% → 89.6% (+15.9pp)")
+    ax_a.plot(em10_x, em10_y, color=PALETTE["hdv23_dark"], marker="*", lw=3.0, ms=12.0, zorder=9, label="Official N=10k Halt (K=16): 75.0% → 91.50%!")
+    ax_a.scatter([6], [fast10_r6], color="#117864", marker="^", s=68, zorder=8, edgecolor="white", linewidth=0.7, label=f"Official N=10k Fast 32T (R6): {fast10_r6:.2f}%")
+
+    # Value labels (positioned cleanly above/below curves — zero overlaps!)
+    for i, v in enumerate(fast_2k):
+        if i in (0, 1, 2, 3, 6):
+            dy = -2.2 if i == 0 else (-2.6 if i == 6 else 1.5)
+            va = "top" if dy < 0 else "bottom"
+            ax_a.text(xs[i], v + dy, f"{v:.1f}%", ha="center", va=va, fontsize=7.2, fontweight="bold", color="#0B5345")
+    ax_a.text(5.88, fast10_r6 + 1.4, f"10k Fast:\n{fast10_r6:.2f}%", ha="right", va="bottom", fontsize=6.9, fontweight="bold", color="#117864")
+
+    for i, v in enumerate(deep_2k):
+        if i in (0, 1, 2, 3, 6):
+            dy = -2.7 if i in (0, 6) else 1.5
+            va = "top" if dy < 0 else "bottom"
+            ax_a.text(xs[i], v + dy, f"{v:.1f}%", ha="center", va=va, fontsize=7.3, fontweight="bold", color=PALETTE["hdv22_dark"])
+
+    ax_a.annotate(
+        f"R0 10k: {em10_y[0]:.2f}%",
+        xy=(0.0, em10_y[0]),
+        xytext=(0.55, 70.0),
+        ha="left",
+        va="top",
+        fontsize=7.3,
+        fontweight="bold",
+        color=PALETTE["hdv23_dark"],
+        arrowprops=dict(arrowstyle="->", color=PALETTE["hdv23_dark"], lw=1.0),
+    )
+    ax_a.text(4.85, em10_y[1] + 2.0, f"R3/R5 10k:\n{em10_y[1]:.2f}%", ha="center", va="bottom", fontsize=7.4, fontweight="bold", color=PALETTE["hdv23_dark"])
+    ax_a.text(6.0, em10_y[2] + 2.1, f"R6 10k:\n{em10_y[2]:.2f}%", ha="center", va="bottom", fontsize=8.4, fontweight="bold", color=PALETTE["hdv23_dark"])
+
+    ax_a.text(
+        0.025,
+        0.975,
+        "Latent AlphaZero RSI Regime (0 Extra Human Labels):\n"
+        "• 1k labeled + 23,948 27-unit-verified self-play (0 test overlap)\n"
+        "• Pure unsupervised halt at test time (0 rules, S=1 [SCREENING])\n"
+        "• *R4/R5 held R3 weights via id_val guard while growing pool to 24.9k",
+        transform=ax_a.transAxes,
+        ha="left",
+        va="top",
+        fontsize=6.35,
+        fontweight="bold",
+        color="#1B4F72",
+        bbox=dict(boxstyle="round,pad=0.28", fc="#EBF5FB", ec=PALETTE["hdv23"], lw=0.9),
+    )
+
+    ax_a.set_xticks(xs)
+    ax_a.set_xticklabels(x_lbls, fontsize=7.9)
+    ax_a.set_xlabel("RSI Round (Cumulative Verified Training Pool)")
+    ax_a.set_ylabel("Whole-Grid Exact Match (%, 100% 27-Unit Valid)")
+    ax_a.set_title("A. Zero-Label RSI Surge: Crossing HRM & TRM (R0 → R6)")
+    ax_a.set_xlim(-0.42, 6.52)
+    ax_a.set_ylim(34.0, 108.5)
+    ax_a.legend(loc="lower right", fontsize=6.15, frameon=True, framealpha=0.95)
+
+    # =========================================================================
+    # PANEL B (Col 1, Full Height): Compute Inversion (Accuracy ↑, Thinking Loops ↓ 38.4%!)
+    # =========================================================================
+    ax_b = fig.add_subplot(gs[:, 1])
+    ax_b_r = ax_b.twinx()
+    ax_b_r.spines["top"].set_visible(False)
+    ax_b_r.grid(False)
+
+    pools_k = [float(r["verified_pool_size"]) / 1000.0 for r in rd_rows]
+    avgT_2k = [float(r["deep_avg_T"]) for r in rd_rows]
+    r0_10k_k16 = [c for c in r0_10k_rec["adaptive_halt"] if int(c["K"]) == 16][0]
+    avgT_10k_x = [0, 5, 6]
+    avgT_10k_y = [
+        float(r0_10k_k16["avg_T"]),
+        float(final_r5_10k["deep_avg_T"]),
+        float(r6_rec["eval_10k_avg_T"]),
+    ]
+    gf_r0 = float(r0_10k_k16["avg_flops_per_ex"]) / 1e9
+    gf_r6 = float(r6_rec["eval_10k"]["adaptive_k16"]["avg_flops_per_ex"]) / 1e9
+    flop_red = gf_r0 / gf_r6
+    loop_drop_pct = (1.0 - avgT_10k_y[-1] / avgT_10k_y[0]) * 100.0
+
+    # Background verified-pool bars strictly in lower 0..30% band (right y-axis)
+    b_bars = ax_b_r.bar(xs, pools_k, width=0.56, color="#D6EAF8", edgecolor="#85C1E9", linewidth=0.8, alpha=0.85, zorder=1, label="Verified Zero-Label Pool (right, k)")
+    for b, pk in zip(b_bars, pools_k):
+        ax_b_r.text(b.get_x() + b.get_width() / 2, pk + 0.9, f"{pk:.1f}k", ha="center", va="bottom", fontsize=6.9, fontweight="bold", color="#2874A6")
+
+    # Foreground avg_T curves strictly in upper 38..85% band (left y-axis)
+    ax_b.set_zorder(ax_b_r.get_zorder() + 1)
+    ax_b.patch.set_visible(False)
+
+    lb1, = ax_b.plot(xs, avgT_2k, color=PALETTE["hdv22"], marker="o", lw=2.5, ms=6.2, zorder=7, label="N=2k K=16 Mean Loops (113.8 → 72.2 T)")
+    lb2, = ax_b.plot(avgT_10k_x, avgT_10k_y, color=PALETTE["hdv23_dark"], marker="*", lw=3.0, ms=12.0, zorder=9, label=f"Official N=10k K=16 Loops (111.1 → 68.4 T, −{loop_drop_pct:.1f}%)")
+
+    for i, tv in enumerate(avgT_2k):
+        if i in (0, 1, 2, 3, 6):
+            dy = 3.5 if i != 6 else 4.2
+            ax_b.text(xs[i], tv + dy, f"{tv:.1f}T", ha="center", va="bottom", fontsize=7.3, fontweight="bold", color=PALETTE["hdv22_dark"])
+
+    ax_b.annotate(
+        f"10k R0: {avgT_10k_y[0]:.1f}T\n({gf_r0:.0f} GF)",
+        xy=(0.0, avgT_10k_y[0]),
+        xytext=(-0.38, 132.0),
+        ha="left",
+        va="bottom",
+        fontsize=6.9,
+        fontweight="bold",
+        color=PALETTE["hdv23_dark"],
+        arrowprops=dict(arrowstyle="->", color=PALETTE["hdv23_dark"], lw=1.0, connectionstyle="arc3,rad=0.18"),
+    )
+    ax_b.text(4.78, avgT_10k_y[1] - 4.5, f"10k R5: {avgT_10k_y[1]:.1f}T", ha="center", va="top", fontsize=7.1, fontweight="bold", color=PALETTE["hdv23_dark"])
+    ax_b.text(5.98, avgT_10k_y[2] - 4.5, f"10k R6: {avgT_10k_y[2]:.1f}T\n({gf_r6:.0f} GF)", ha="center", va="top", fontsize=7.2, fontweight="bold", color=PALETTE["hdv23_dark"])
+
+    ax_b.text(
+        0.975,
+        0.975,
+        f"AlphaZero Compute Inversion:\n"
+        f"• Official 10k EM: +16.52 pp (74.98% → 91.50%)\n"
+        f"• Official 10k Compute: {flop_red:.2f}× FEWER FLOPs (−{loop_drop_pct:.1f}% T)!\n"
+        f"• 99.93% (23,931/23,948) solved by pure ensemble",
+        transform=ax_b.transAxes,
+        ha="right",
+        va="top",
+        fontsize=6.5,
+        fontweight="bold",
+        color="#0B5345",
+        bbox=dict(boxstyle="round,pad=0.26", fc="#E8F8F5", ec=PALETTE["ortho"], lw=0.9),
+    )
+
+    ax_b.set_xticks(xs)
+    ax_b.set_xticklabels(x_lbls, fontsize=7.9)
+    ax_b.set_xlabel("RSI Round (Disjoint Self-Play Slices, 0 Test Overlap)")
+    ax_b.set_ylabel("Mean Adaptive Thinking Steps (avg T) ↓", color=PALETTE["hdv23_dark"])
+    ax_b_r.set_ylabel("Verified Training Pool (Thousands of Puzzles)", color="#2874A6")
+    ax_b.tick_params(axis="y", colors=PALETTE["hdv23_dark"])
+    ax_b_r.tick_params(axis="y", colors="#2874A6")
+    ax_b.set_xlim(-0.48, 6.52)
+    ax_b.set_ylim(8.0, 165.0)
+    ax_b_r.set_ylim(0.0, 98.0)
+    ax_b.set_title("B. Compute Inversion: −38.4% Loops as Pool Hits 24.9k")
+    ax_b.legend(handles=[lb1, lb2, b_bars], loc="upper right", bbox_to_anchor=(0.985, 0.80), fontsize=5.95, frameon=True, framealpha=0.95)
+
+    # =========================================================================
+    # PANEL C1 (Col 2 Top): Official N=10,000 K-Scaling (R0 vs Final R6)
+    # =========================================================================
+    ax_c1 = fig.add_subplot(gs[0, 2])
+    r0_10k_map = {int(c["K"]): float(c["exact_match"]) * 100.0 for c in r0_10k_rec["adaptive_halt"]}
+    r6_10k_map = {int(c["K"]): float(c["exact_match"]) * 100.0 for c in r6_rec["eval_10k"]["adaptive_halt"]}
+
+    k_cats = ["Fast\n(K=2, 32T)", "Halt\nK=2", "Halt\nK=4", "Halt\nK=8", "Halt\nK=16"]
+    r0_vals = [0.0, r0_10k_map[2], r0_10k_map[4], r0_10k_map[8], r0_10k_map[16]]
+    r6_vals = [fast10_r6, r6_10k_map[2], r6_10k_map[4], r6_10k_map[8], r6_10k_map[16]]
+
+    xc1 = np.arange(len(k_cats))
+    w = 0.36
+    # Plot R0 bars for K=2..16, and R6 bars for all 5
+    b_r0 = ax_c1.bar(xc1[1:] - w / 2, r0_vals[1:], width=w, color="#85C1E9", edgecolor="white", lw=0.7, label="Round 0 (1k Labeled Anchor)")
+    b_r6_fast = ax_c1.bar([xc1[0]], [r6_vals[0]], width=w * 1.15, color=PALETTE["ortho"], edgecolor="white", lw=0.7, label="Round 6 Fast 32T (29.9 GF)")
+    b_r6 = ax_c1.bar(xc1[1:] + w / 2, r6_vals[1:], width=w, color=PALETTE["hdv23_dark"], edgecolor="white", lw=0.7, label="Round 6 Consolidation (24.9k RSI)")
+
+    ax_c1.axhline(87.4, color="#7D3C98", linestyle="--", lw=1.5, label="TRM 7M Ref (87.4%)")
+    ax_c1.text(xc1[0], r6_vals[0] + 1.5, f"{r6_vals[0]:.1f}%", ha="center", va="bottom", fontsize=7.0, fontweight="bold", color="#0B5345")
+    for b0, b6, v0, v6 in zip(b_r0, b_r6, r0_vals[1:], r6_vals[1:]):
+        ax_c1.text(b0.get_x() + b0.get_width() / 2, v0 + 1.3, f"{v0:.1f}", ha="center", va="bottom", fontsize=6.4, color="#2874A6")
+        ax_c1.text(b6.get_x() + b6.get_width() / 2, v6 + 1.3, f"{v6:.1f}%", ha="center", va="bottom", fontsize=7.0, fontweight="bold", color=PALETTE["hdv23_dark"])
+
+    ax_c1.set_xticks(xc1)
+    ax_c1.set_xticklabels(k_cats, fontsize=7.5)
+    ax_c1.set_ylabel("N=10,000 Exact Match (%)")
+    ax_c1.set_title("C1. Official N=10,000: Beats TRM at K=4 & Breaks 90% at K=8")
+    ax_c1.set_ylim(44.0, 108.0)
+    ax_c1.legend(loc="lower right", fontsize=5.85, frameon=True, framealpha=0.95, ncol=2)
+
+    # =========================================================================
+    # PANEL C2 (Col 2 Bottom): Official N=10,000 Difficulty Strata Surge (r0 / r1-19 / r20+)
+    # =========================================================================
+    ax_c2 = fig.add_subplot(gs[1, 2])
+    r0_st = r0_10k_k16["rating_strata"]
+    r6_st = r6_rec["eval_10k"]["adaptive_k16"]["rating_strata"]
+    st_keys = [("r0", "r0 Easy\n(n=1,411)"), ("r1_19", "r1–19 Hard\n(n=4,097)"), ("r20p", "r20+ Extreme\n(n=4,492)")]
+    xc2 = np.arange(len(st_keys))
+    r0_em_s = [float(r0_st[k]["exact_match"]) * 100.0 for k, _ in st_keys]
+    r6_em_s = [float(r6_st[k]["exact_match"]) * 100.0 for k, _ in st_keys]
+    r0_t_s = [float(r0_st[k]["avg_T"]) for k, _ in st_keys]
+    r6_t_s = [float(r6_st[k]["avg_T"]) for k, _ in st_keys]
+
+    bc0 = ax_c2.bar(xc2 - w / 2, r0_em_s, width=w, color="#85C1E9", edgecolor="white", lw=0.7, label="Round 0 K=16 (EM & avg T)")
+    bc6 = ax_c2.bar(xc2 + w / 2, r6_em_s, width=w, color=PALETTE["hdv23_dark"], edgecolor="white", lw=0.7, label="Round 6 K=16 (EM & avg T)")
+
+    for i, (b0, b6, e0, e6, t0, t6) in enumerate(zip(bc0, bc6, r0_em_s, r6_em_s, r0_t_s, r6_t_s)):
+        dx0 = -0.05 if i == 0 else 0.0
+        dx6 = 0.06 if i == 0 else 0.02
+        ax_c2.text(b0.get_x() + b0.get_width() / 2 + dx0, e0 + 1.5, f"{e0:.1f}%\n({t0:.0f}T)", ha="center", va="bottom", fontsize=6.3, color="#2874A6")
+        lbl6 = f"{e6:.1f}%\n({t6:.0f}T)" if i == 0 else f"{e6:.1f}% (+{e6 - e0:.1f})\n({t6:.0f}T)"
+        ax_c2.text(b6.get_x() + b6.get_width() / 2 + dx6, e6 + 1.5, lbl6, ha="center", va="bottom", fontsize=6.5, fontweight="bold", color=PALETTE["hdv23_dark"])
+
+    ax_c2.set_xticks(xc2)
+    ax_c2.set_xticklabels([lbl for _, lbl in st_keys], fontsize=7.8)
+    ax_c2.set_ylabel("N=10,000 K=16 Exact Match (%)")
+    ax_c2.set_xlabel("Official Sudoku-Extreme Rating Stratum (e364f44834c2)")
+    ax_c2.set_title("C2. Extreme-Stratum Surge: r20+ +21.1 pp at −41.1% Loops")
+    ax_c2.set_ylim(45.0, 118.0)
+    ax_c2.legend(loc="lower left", fontsize=6.1, frameon=True, framealpha=0.95)
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out_path, dpi=dpi, bbox_inches="tight", pad_inches=0.14)
+    plt.close(fig)
+
+
+# ---------------------------------------------------------------------------
 # CLI Entrypoint
 # ---------------------------------------------------------------------------
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Generate 7 crisp 300-DPI publication figures on CPU.")
+    parser = argparse.ArgumentParser(description="Generate 8 crisp 300-DPI publication figures on CPU.")
     parser.add_argument("--results-dir", type=Path, default=DEFAULT_RESULTS_DIR)
     parser.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR)
     parser.add_argument("--pillar5-json", type=Path, default=DEFAULT_PILLAR5_JSON)
@@ -2163,8 +2426,9 @@ def main() -> int:
         ("fig3_carry_extrapolation.png", lambda p: render_fig3_carry_extrapolation(data, p, args.dpi)),
         ("fig4_ablation_necessity.png", lambda p: render_fig4_ablation_necessity(data, args.pillar5_json, p, args.dpi)),
         ("fig5_pillar5_mechanistic.png", lambda p: render_fig5_pillar5_mechanistic(args.pillar5_json, args.results_dir, p, args.dpi)),
-        ("fig6_frontier_and_viral.png", lambda p: render_fig6_frontier_and_viral(args.results_dir, p, args.dpi)),
+        ("fig6_frontier_and_benchmarks.png", lambda p: render_fig6_frontier_and_benchmarks(args.results_dir, p, args.dpi)),
         ("fig7_path_a_paradigm_breakthrough.png", lambda p: render_fig7_path_a_paradigm_breakthrough(args.results_dir, p, args.dpi)),
+        ("fig8_latent_alphazero_rsi.png", lambda p: render_fig8_latent_alphazero_rsi(args.results_dir, p, args.dpi)),
     ]
 
     for fname, fn in targets:

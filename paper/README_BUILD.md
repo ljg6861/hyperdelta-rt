@@ -2,7 +2,7 @@
 
 This directory contains the submission-ready arXiv LaTeX manuscript for **HyperDelta-RT v2.3**:
 
-- `hyperdelta_rt.tex` — Complete paper source (Sections 1–8 + Appendices A–B, embedding all 7 300-DPI figures from `../analysis/figures/fig1..fig7.png`).
+- `hyperdelta_rt.tex` — Complete paper source (Sections 1–8 + Appendices A–B, embedding all 8 300-DPI figures from `../analysis/figures/fig1..fig8.png`).
 - `references.bib` — Verified BibTeX bibliography (29 references).
 - `lint_latex.py` — Automated CPU-only static verifier (braces, environments, math delimiters, `\label`/`\ref`/`\eqref`, `\cite` keys vs `references.bib`, `\includegraphics` path checks, and table column integrity).
 

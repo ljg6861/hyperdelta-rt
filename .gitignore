@@ -22,7 +22,7 @@ build/
 results/**/*.pt
 results/**/checkpoints/
 results/checkpoints/
-results/public_viral/latent_alphazero_rsi/round*_verified_selfplay.json
+results/reasoning_benchmarks/latent_alphazero_rsi/round*_verified_selfplay.json
 
 # Cached Datasets & Large NumPy / Archive Artifacts
 data/

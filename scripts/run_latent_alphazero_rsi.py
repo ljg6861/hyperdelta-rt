@@ -24,8 +24,8 @@ Proves genuine ZERO-HUMAN-LABEL, ZERO-CoT recursive self-improvement starting fr
   Final Official Evaluation:
     Evaluate the strictly `id_val`-best RSI round on official full-CSV `N=10,000` (`e364f44834c2`).
 
-Strictly isolated to `results/public_viral/latent_alphazero_rsi/` and
-`results/public_viral/latent_alphazero_rsi_summary.jsonl` (refuses root `results/`).
+Strictly isolated to `results/reasoning_benchmarks/latent_alphazero_rsi/` and
+`results/reasoning_benchmarks/latent_alphazero_rsi_summary.jsonl` (refuses root `results/`).
 """
 
 from __future__ import annotations
@@ -60,8 +60,8 @@ from torch.utils.data import DataLoader
 from torch.utils.data.distributed import DistributedSampler
 
 from src.benchmarks.base import BenchmarkDataset, ExampleRecord, make_collate_fn, sha256_str, split_digest
-from src.benchmarks.public_viral import (
-    PUBLIC_VIRAL_DIR,
+from src.benchmarks.reasoning_grids import (
+    REASONING_GRIDS_DIR,
     SUDOKU_EXTREME_TEST_URL,
     SUDOKU_EXTREME_TRAIN_URL,
     AugmentedGridDataset,
@@ -80,7 +80,7 @@ from src.common import IGNORE_INDEX, ModelConfig, TaskSpec, seed_everything
 from src.gpu_lock import assert_vram_budget, clear_cuda_cache, get_peak_vram_mb, gpu_lock, reset_peak_vram
 from src.models.hyper_delta_v23 import HyperDeltaV23
 from src.trainer import _build_adamw
-from scripts.run_public_viral import (
+from scripts.run_reasoning_benchmarks import (
     ModelEMA,
     _compute_lr,
     _estimate_flops_kt,
@@ -89,14 +89,14 @@ from scripts.run_public_viral import (
 )
 
 DEFAULT_ANCHOR_CKPT = (
-    "results/public_viral/checkpoints/"
-    "viral_v23_trm7m_sota_aug_sudoku_extreme_7m_hyper_delta_v23_lr1e-03_s42_best.pt"
+    "results/reasoning_benchmarks/checkpoints/"
+    "bench_v23_trm7m_sota_aug_sudoku_extreme_7m_hyper_delta_v23_lr1e-03_s42_best.pt"
 )
-DEFAULT_RSI_DIR = "results/public_viral/latent_alphazero_rsi"
-DEFAULT_SUMMARY_JSONL = "results/public_viral/latent_alphazero_rsi_summary.jsonl"
-UNLABELED_POOL_15K_PATH = PUBLIC_VIRAL_DIR / "sudoku_extreme" / "unlabeled_pool_15k.json"
+DEFAULT_RSI_DIR = "results/reasoning_benchmarks/latent_alphazero_rsi"
+DEFAULT_SUMMARY_JSONL = "results/reasoning_benchmarks/latent_alphazero_rsi_summary.jsonl"
+UNLABELED_POOL_15K_PATH = REASONING_GRIDS_DIR / "sudoku_extreme" / "unlabeled_pool_15k.json"
 UNLABELED_POOL_PATH = UNLABELED_POOL_15K_PATH
-OFFICIAL_10K_CACHE_PATH = PUBLIC_VIRAL_DIR / "sudoku_extreme" / "official_10k_e364f448_cache.json"
+OFFICIAL_10K_CACHE_PATH = REASONING_GRIDS_DIR / "sudoku_extreme" / "official_10k_e364f448_cache.json"
 TRM_TARGET_PCT = 87.4
 
 # Precomputed 8 dihedral (D4) index permutations on a 9x9 grid (exact match to np.rot90 + np.fliplr)
@@ -111,7 +111,7 @@ def _default_pool_path(n_pool: int) -> Path:
     if n_pool == 15000:
         return UNLABELED_POOL_15K_PATH
     tag = f"{n_pool // 1000}k" if (n_pool % 1000 == 0) else str(n_pool)
-    return PUBLIC_VIRAL_DIR / "sudoku_extreme" / f"unlabeled_pool_{tag}.json"
+    return REASONING_GRIDS_DIR / "sudoku_extreme" / f"unlabeled_pool_{tag}.json"
 
 
 def _assert_isolated(path: Path) -> None:
@@ -244,7 +244,7 @@ def build_or_load_unlabeled_pool_15k(
       `public_test_2k`, `public_test_10k`) so post-verification self-play solutions also prove 0%
       solved-grid isomorphism leakage against every evaluation split!
     """
-    sx_dir = PUBLIC_VIRAL_DIR / "sudoku_extreme"
+    sx_dir = REASONING_GRIDS_DIR / "sudoku_extreme"
     sx_dir.mkdir(parents=True, exist_ok=True)
     target_pool_path = Path(pool_path) if pool_path is not None else _default_pool_path(n_pool)
 

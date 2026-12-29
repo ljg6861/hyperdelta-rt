@@ -1560,10 +1560,10 @@ def test_gate2g_frontier_lm_audit() -> Dict[str, Any]:
     }
 
 
-def test_gate2h_public_viral_audit() -> Dict[str, Any]:
-    """Gate 2h: Independent oracle audit of Public Viral HRM/TRM leaderboards (`src/benchmarks/public_viral.py`)."""
+def test_gate2h_reasoning_benchmarks_audit() -> Dict[str, Any]:
+    """Gate 2h: Independent oracle audit of public reasoning grid benchmarks (`src/benchmarks/reasoning_grids.py`)."""
     from collections import deque
-    from src.benchmarks.public_viral import (
+    from src.benchmarks.reasoning_grids import (
         AugmentedGridDataset,
         MAZE30_GOAL,
         MAZE30_OPEN,
@@ -1574,7 +1574,7 @@ def test_gate2h_public_viral_audit() -> Dict[str, Any]:
         canonical_d4_hash_maze30,
     )
     from src.benchmarks.sudoku9x9 import BLANK_ID, DIGIT_OFFSET, canonical_digit_relabel9, solve_sudoku9
-    from scripts.run_public_viral import _ensure_isolated_results_dir, build_viral_model
+    from scripts.run_reasoning_benchmarks import _ensure_isolated_results_dir, build_benchmark_model
 
     # 1. sapientinc/sudoku-extreme
     sx1 = build_sudoku_extreme_splits(seed=42, augment=False, use_cache=True)
@@ -1672,11 +1672,11 @@ def test_gate2h_public_viral_audit() -> Dict[str, Any]:
     # 3. Runner isolation & window config verification
     try:
         _ensure_isolated_results_dir("results")
-        raise AssertionError("run_public_viral allowed root results/!")
+        raise AssertionError("run_reasoning_benchmarks allowed root results/!")
     except ValueError:
         pass
-    m_sx, _ = build_viral_model("hyper_delta_v23", sx1.task_spec, "sudoku_extreme", tier="13m")
-    m_mz, _ = build_viral_model("hyper_delta_v23", mz1.task_spec, "maze_30x30", tier="13m")
+    m_sx, _ = build_benchmark_model("hyper_delta_v23", sx1.task_spec, "sudoku_extreme", tier="13m")
+    m_mz, _ = build_benchmark_model("hyper_delta_v23", mz1.task_spec, "maze_30x30", tier="13m")
     assert m_sx.bidir_local_window == 96 and m_mz.bidir_local_window == 64
 
     return {
@@ -1700,7 +1700,7 @@ ALL_TESTS: List[Tuple[str, Callable[[], Dict[str, Any]]]] = [
     ("Gate 2e: Language Modeling Audit (16-gram + BPB)", test_gate2_language_modeling_audit),
     ("Gate 2f: Frontier 9x9 Sudoku Independent Oracle Audit", test_gate2f_sudoku9x9_audit),
     ("Gate 2g: Frontier Long-Context LM Audit (1024->4096)", test_gate2g_frontier_lm_audit),
-    ("Gate 2h: Public Viral Leaderboards Audit (Sudoku-Extreme & Maze-30x30)", test_gate2h_public_viral_audit),
+    ("Gate 2h: Reasoning Grid Benchmarks Audit (Sudoku-Extreme & Maze-30x30)", test_gate2h_reasoning_benchmarks_audit),
     ("Gate 3: Strict Causal & Padding Integrity (T=1..16)", test_gate3_strict_causal_and_padding_integrity),
     ("Gate 4: Exact Params & FlopCounterMode Cross-Check", test_gate4_params_and_flops_audit),
     ("Gate 5: Baseline Fairness & Dead-Param Gradient Audit", test_gate5_baseline_fairness_and_gradient_flow),
