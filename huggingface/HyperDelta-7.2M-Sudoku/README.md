@@ -20,7 +20,9 @@ tags:
 
 # HyperDelta-7.2M-Sudoku (`HyperDelta-RT v2.3`, 2D Alternating Scan + Latent AlphaZero Bounded RSI)
 
-**HyperDelta-7.2M-Sudoku** is a **`7.20M`-parameter** pure-latent Recurrent Transformer (`0` Chain-of-Thought tokens, `0` test-time Sudoku rules) trained on `sapientinc/sudoku-extreme`:
+![Figure 8: Latent AlphaZero Bounded RSI on Sudoku-Extreme](fig8_latent_alphazero_rsi.png)
+
+**HyperDelta-7.2M-Sudoku** is a **`7.20M`-parameter** pure-latent Recurrent Transformer (`0` Chain-of-Thought tokens, `0` test-time Sudoku rules) trained on `sapientinc/sudoku-extreme`. Full source code, 1-command reproduction script (`scripts/reproduce_sudoku_sota.py`), and arXiv preprint live at **[github.com/ljg6861/hyperdelta-rt](https://github.com/ljg6861/hyperdelta-rt)**:
 
 - **Strict `1,000`-Labeled Regime (Round 0):** Solves **`74.98%`** (`7,498 / 10,000`, `100%` 27-unit valid, `avg_T = 111.0`, `824.4 GF`) on the official full-CSV `N = 10,000` test slice (`e364f44834c2`) — outperforming **`HRM (27M: 55.0%)` by `+19.98 pp` with `3.75×` fewer parameters**.
 - **Latent AlphaZero Bounded RSI (`Round 0 → Round 6`, Zero Extra Human Labels, Zero Test Rules):** Distilling `23,948` self-solved unlabeled puzzles (verified 27-unit valid during training ONLY; `0` exact / `0` $D_4$+digit / `0` solved-grid isomorphism overlap vs all protected splits and all `422,786` rows of `test.csv`) + smooth `id_val_loss` consolidation pushes the exact same `7.20M` model to **`91.50%` (`9,150 / 10,000`, `100%` 27-unit valid, `avg_T = 68.39`, `507.7 GF`)** — **`+16.52 pp` over Round 0 while using `1.62×` FEWER FLOPs (`-38.4%` fewer thinking loops!)**, surpassing **`TRM 7M (87.4%)` at just `K = 4` (`88.58%`)** and breaking `90%` at `K = 8` (`90.12%`).
@@ -33,8 +35,8 @@ tags:
 | **Parameters** | `7,199,404` non-embed / `7,203,628` total (`d=384, H=8, d_ff=1024, d_w=288, H_w=6, M=20, W_loc=96`) |
 | **Round 0 Base Setup** | `1,000` `train.csv` puzzles (`[AUG]` train-only Sudoku group), `EMA = 0.999`, `N_sup = 8 × T_cyc = 4` carry-forward latent deep supervision (`0` CoT), strict `id_val` (`N=500`) selection |
 | **RSI Consolidation Setup** | `1,000` labeled + `23,948` zero-label self-play puzzles (`train.csv` rows `>= 7,001`, `answer_column_read = False`, `0` overlap vs all `422,786` `test.csv` rows), `10k` DDP steps (`lr = 1.5e-4 -> 1.0e-5`, `id_val_loss` selection at `step = 8,000`) |
-| **Best Checkpoint Artifact** | `consolidation_best.pt` (`sha256 = 1ee1797aabe3ed56`, `27.52 MiB`, `EMA = 0.999` weights) |
-| **Round 0 Anchor Artifact** | `bench_v23_trm7m_sota_aug_sudoku_extreme_7m_hyper_delta_v23_lr1e-03_s42_best.pt` (strict `1k` base) |
+| **Best Checkpoint Artifact** | `consolidation_best.pt` (`sha256 = 1ee1797aabe3ed56`, `27.52 MiB`, `EMA = 0.999` weights — **`91.50%`** `N=10,000`) |
+| **Round 0 Anchor Artifact** | `round0_strict1k_base_best.pt` (`sha256 = 8c2914e20ddbc753`, `137.63 MiB` — **`74.98%`** strict `1k` base) |
 | **License** | MIT |
 
 ## Audited `sapientinc/sudoku-extreme` Leaderboard (`S = 1 [SCREENING, AUG]`, `0` CoT, `0` Test Rules)
@@ -74,11 +76,18 @@ All puzzles verified `0%` exact, canonical digit-relabeling, and `D_4` overlap a
 
 ```python
 import torch
+from huggingface_hub import hf_hub_download
+
+# Clone https://github.com/ljg6861/hyperdelta-rt and `pip install -e .`
 from src.benchmarks.reasoning_grids import build_sudoku_extreme_splits
 from src.common import ModelConfig
 from src.models.hyper_delta_v23 import HyperDeltaV23
 
-ck = torch.load("consolidation_best.pt", map_location="cpu", weights_only=False)
+ckpt_path = hf_hub_download(
+    repo_id="firstStep-forMan/HyperDelta-7.2M-Sudoku",
+    filename="consolidation_best.pt",  # or "round0_strict1k_base_best.pt" for the strict-1k Round 0 anchor
+)
+ck = torch.load(ckpt_path, map_location="cpu", weights_only=False)
 state = ck.get("model_state_dict") or ck["state_dict"]
 model = HyperDeltaV23(ModelConfig(**ck["model_config"])).eval()
 model.load_state_dict(state, strict=True)
@@ -91,15 +100,12 @@ pred_digits = (out.logits.argmax(dim=-1)[0] - 1).tolist()  # digits 1..9 (0 CoT 
 print("Solved 9x9 grid:", pred_digits[:9], "...")
 ```
 
-## Upload Instructions (`huggingface-cli`)
+## Included Repository Files
 
-```bash
-huggingface-cli repo create HyperDelta-7.2M-Sudoku --type model
-huggingface-cli upload ljg6861/HyperDelta-7.2M-Sudoku huggingface/HyperDelta-7.2M-Sudoku/README.md README.md
-huggingface-cli upload ljg6861/HyperDelta-7.2M-Sudoku \
-  results/reasoning_benchmarks/latent_alphazero_rsi/consolidation_best.pt \
-  consolidation_best.pt
-```
+- `consolidation_best.pt` (`27.52 MiB`, `sha256 = 1ee1797aabe3ed56`) — audited Round 6 Latent AlphaZero RSI checkpoint (`91.50%` on official `N = 10,000`, `avg_T = 68.39`)
+- `round0_strict1k_base_best.pt` (`137.63 MiB`, `sha256 = 8c2914e20ddbc753`) — audited Round 0 strict `1,000`-labeled base checkpoint (`74.98%` on official `N = 10,000`)
+- `latent_alphazero_rsi_summary.jsonl` — complete Round `0 → 6` audited evaluation metrics (`N = 2,000` & `N = 10,000`)
+- `fig8_latent_alphazero_rsi.png` — 300-DPI Latent AlphaZero Bounded RSI figure
 
 ## Limitations & Mandatory Honest Disclosures
 

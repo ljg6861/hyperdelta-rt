@@ -5,6 +5,8 @@
 [![PyTorch 2.4+](https://img.shields.io/badge/PyTorch-2.4%2B-EE4C2C.svg)](pyproject.toml)
 [![Zero CoT](https://img.shields.io/badge/Reasoning-100%25%20Latent%20(0%20CoT)-10b981.svg)](docs/BREAKTHROUGH_REPORT.md)
 [![Paper](https://img.shields.io/badge/Paper-arXiv%20LaTeX%20Preprint-b31b1b.svg)](paper/hyperdelta_rt.tex)
+[![HuggingFace 125M](https://img.shields.io/badge/%F0%9F%A4%97%20Weights-HyperDelta--125M-ffd21e.svg)](https://huggingface.co/firstStep-forMan/HyperDelta-125M)
+[![HuggingFace 7.2M](https://img.shields.io/badge/%F0%9F%A4%97%20Weights-HyperDelta--7.2M--Sudoku%20(91.5%25)-ffd21e.svg)](https://huggingface.co/firstStep-forMan/HyperDelta-7.2M-Sudoku)
 [![Audit Status](https://img.shields.io/badge/Independent%20Audit-0%20Hard%20Violations-success.svg)](docs/BREAKTHROUGH_REPORT.md)
 
 ![HyperDelta-RT v2.3 Path A Paradigm Breakthrough](analysis/figures/fig7_path_a_paradigm_breakthrough.png)
@@ -123,12 +125,12 @@ print(out.shape, S_final.shape, o_next.shape)  # [1, 8, 256, 64], [1, 8, 64, 64]
 
 ---
 
-## Pretrained Model Cards (HuggingFace-Ready)
+## Pretrained Weights & Model Cards (Live on HuggingFace)
 
-| Model Card | Non-Embed / Total Params | Headline Audited Result | Card Path |
+| Model | Non-Embed / Total Params | Headline Audited Result | HuggingFace Hub & Local Card |
 |---|---:|---|---|
-| **`HyperDelta-125M`** | `123.5M` / `200.7M` (tied `50,257`) | `1.0B` FineWeb-Edu: `3.91×` lower `8K` PPL vs `GPT-2-125M` (`29.36` vs `114.93`), `T=1→16` zero-CoT `lm-eval` crossover (`40.85%` vs `40.12%`) | [huggingface/HyperDelta-125M/README.md](huggingface/HyperDelta-125M/README.md) |
-| **`HyperDelta-7.2M-Sudoku`** | `7.20M` (`2D 9×9` Alternating Scan) | `sapientinc/sudoku-extreme` `N=10,000`: **`74.98%`** strict `1k` -> **`91.50%`** Latent AlphaZero RSI (`0` extra human labels, `0` test rules, `100%` 27-unit valid) | [huggingface/HyperDelta-7.2M-Sudoku/README.md](huggingface/HyperDelta-7.2M-Sudoku/README.md) |
+| **`HyperDelta-125M`** | `123.5M` / `200.7M` (tied `50,257`) | `1.0B` FineWeb-Edu: `3.91×` lower `8K` PPL vs `GPT-2-125M` (`29.36` vs `114.93`), `T=1→16` zero-CoT `lm-eval` crossover (`40.85%` vs `40.12%`) | [🤗 `firstStep-forMan/HyperDelta-125M`](https://huggingface.co/firstStep-forMan/HyperDelta-125M) · [card](huggingface/HyperDelta-125M/README.md) |
+| **`HyperDelta-7.2M-Sudoku`** | `7.20M` (`2D 9×9` Alternating Scan) | `sapientinc/sudoku-extreme` `N=10,000`: **`74.98%`** strict `1k` -> **`91.50%`** Latent AlphaZero RSI (`0` extra human labels, `0` test rules, `100%` 27-unit valid) | [🤗 `firstStep-forMan/HyperDelta-7.2M-Sudoku`](https://huggingface.co/firstStep-forMan/HyperDelta-7.2M-Sudoku) · [card](huggingface/HyperDelta-7.2M-Sudoku/README.md) |
 
 ---
 

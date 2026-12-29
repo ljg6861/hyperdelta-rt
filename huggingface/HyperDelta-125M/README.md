@@ -19,7 +19,9 @@ tags:
 
 # HyperDelta-125M (`HyperDelta-RT v2.3`, `1.0B` FineWeb-Edu Base Model)
 
-**HyperDelta-125M** is a `123.5M` non-embedding (`200.7M` total with tied `50,257` GPT-2 BPE embeddings) **Latent Recurrent Transformer** trained on **`1.0B` tokens** of `HuggingFaceFW/fineweb-edu` (`sample-10BT`) at context length `L = 2048`. It features strictly **$O(N)$ compute**, strictly **$O(1)$-in-$N$ streaming KV-cache**, **zero RoPE**, a custom **Fused Block-Schur WY Triton `H-DeltaScan` kernel**, and a continuous **silent test-time latent depth dial (`T = 1 → 16`, ZERO Chain-of-Thought tokens)**.
+![Figure 7: Path A Paradigm Breakthrough](fig7_path_a_paradigm_breakthrough.png)
+
+**HyperDelta-125M** is a `123.5M` non-embedding (`200.7M` total with tied `50,257` GPT-2 BPE embeddings) **Latent Recurrent Transformer** trained on **`1.0B` tokens** of `HuggingFaceFW/fineweb-edu` (`sample-10BT`) at context length `L = 2048`. Code, fused Triton Block-Schur WY `H-DeltaScan` kernel, and full audited reproduction suite live at **[github.com/ljg6861/hyperdelta-rt](https://github.com/ljg6861/hyperdelta-rt)**. It features strictly **$O(N)$ compute**, strictly **$O(1)$-in-$N$ streaming KV-cache**, **zero RoPE**, and a continuous **silent test-time latent depth dial (`T = 1 → 16`, ZERO Chain-of-Thought tokens)**.
 
 ## Model Summary & Architecture
 
@@ -66,13 +68,20 @@ tags:
 
 ```python
 import os, torch
+from huggingface_hub import hf_hub_download
+
 os.environ["LRT_TRITON_SCAN"] = "1"  # Activate fused Triton kernel on Linux CUDA
 
+# Clone https://github.com/ljg6861/hyperdelta-rt and `pip install -e ".[eval]"`
 from scripts.eval_hyperdelta_125m_suite import load_model_from_checkpoint
 from scripts.train_hyperdelta_125m_chinchilla import GPT2TokenizerAdapter
 
+ckpt_path = hf_hub_download(
+    repo_id="firstStep-forMan/HyperDelta-125M",
+    filename="chinchilla125m_hyper_delta_v23_L2048_k1_lr4.0e-04_s42_best.pt",
+)
 tok = GPT2TokenizerAdapter()
-model, meta = load_model_from_checkpoint("chinchilla125m_hyper_delta_v23_L2048_k1_lr4.0e-04_s42_best.pt")
+model, meta = load_model_from_checkpoint(ckpt_path)
 model = model.eval().to("cuda" if torch.cuda.is_available() else "cpu")
 
 prompt = "The capital of France is Paris, and the capital of Japan is"
@@ -85,15 +94,12 @@ with torch.no_grad():
         print(f"T={T:2d} | logP(' Tokyo') = {lp[tokyo_id].item():.3f} | top1 = {tok.decode([int(logits.argmax())])!r}")
 ```
 
-## Upload Instructions (`huggingface-cli`)
+## Included Repository Files
 
-```bash
-huggingface-cli repo create HyperDelta-125M --type model
-huggingface-cli upload ljg6861/HyperDelta-125M huggingface/HyperDelta-125M/README.md README.md
-huggingface-cli upload ljg6861/HyperDelta-125M \
-  results/hyperdelta_125m/checkpoints/chinchilla125m_hyper_delta_v23_L2048_k1_lr4.0e-04_s42_best.pt \
-  chinchilla125m_hyper_delta_v23_L2048_k1_lr4.0e-04_s42_best.pt
-```
+- `chinchilla125m_hyper_delta_v23_L2048_k1_lr4.0e-04_s42_best.pt` (`1,060.00 MiB`, `sha256 = fff9de3b492bb4c1`) — audited `1.0B` FineWeb-Edu `HyperDelta-125M` weights
+- `lm_eval_results.json` — official EleutherAI `lm-eval` & WikiText-103 metrics across `T = 1..16`
+- `triton_vs_flashattn_bench.json` — live Blackwell SM\_120 `1K→64K` Triton `H-DeltaScan` vs FlashAttention-2 benchmark
+- `fig7_path_a_paradigm_breakthrough.png` — 300-DPI Path A benchmark figure
 
 ## Limitations & Intended Use
 
