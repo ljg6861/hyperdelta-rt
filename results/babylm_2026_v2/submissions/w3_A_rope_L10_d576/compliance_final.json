@@ -1,0 +1,546 @@
+{
+  "overall_passed": false,
+  "gates": [
+    {
+      "gate": "training_manifest_and_progress",
+      "passed": true,
+      "checks": [
+        {
+          "check": "run_config_exists",
+          "status": "PASS",
+          "message": "Loaded run_config.json"
+        },
+        {
+          "check": "train_summary_exists",
+          "status": "PASS",
+          "message": "Loaded train_summary.json"
+        },
+        {
+          "check": "seq_len_plus_1_accounting",
+          "status": "PASS",
+          "message": "global_tokens_per_step=32,800 exactly charges (seq_len+1)=1025 tokens/block"
+        },
+        {
+          "check": "corpus_word_budget",
+          "status": "PASS",
+          "message": "train corpus words = 10,000,000 <= 10,000,000"
+        },
+        {
+          "check": "zero_dev_leakage",
+          "status": "PASS",
+          "message": "All 6 training files verified non-dev"
+        },
+        {
+          "check": "per_file_epoch_cap",
+          "status": "PASS",
+          "message": "All 6 files <= 10.00x exposure (max=9.987x)"
+        },
+        {
+          "check": "progress_monotonic",
+          "status": "PASS",
+          "message": "102 rows in w3_A_rope_L10_d576_progress.jsonl, words_exposed strictly non-decreasing"
+        },
+        {
+          "check": "progress_words_cap",
+          "status": "PASS",
+          "message": "Max words_exposed = 99,834,757 <= 100,000,000"
+        },
+        {
+          "check": "progress_epochs_cap",
+          "status": "PASS",
+          "message": "Final epoch = 9.9835 <= 10.0"
+        },
+        {
+          "check": "progress_legal_cap_ok",
+          "status": "PASS",
+          "message": "All progress rows have legal_cap_ok == True"
+        },
+        {
+          "check": "summary_words_cap",
+          "status": "PASS",
+          "message": "train_summary words_exposed=99,834,757 <= 100,000,000"
+        },
+        {
+          "check": "summary_epoch_cap",
+          "status": "PASS",
+          "message": "train_summary epoch=9.9835 <= 10.0"
+        },
+        {
+          "check": "summary_hard_max_epochs",
+          "status": "PASS",
+          "message": "hard_max_epochs=10 <= 10.0"
+        },
+        {
+          "check": "summary_legal_cap_ok",
+          "status": "PASS",
+          "message": "legal_cap_ok == True (max_words=100,000,000)"
+        },
+        {
+          "check": "recomputed_words_exposed",
+          "status": "PASS",
+          "message": "Independently recomputed ceil(163,016,000 * 10,000,000 / 16,328,582) = 99,834,757 (reported 99,834,757) <= 100,000,000"
+        },
+        {
+          "check": "tokens_step_exact",
+          "status": "PASS",
+          "message": "tokens_seen (163,016,000) == step (4970) * global_tokens_per_step (32,800)"
+        }
+      ],
+      "warnings": [],
+      "details": {
+        "last_progress_row": {
+          "step": 4970,
+          "epoch": 9.9835,
+          "tokens_seen": 163016000,
+          "words_exposed": 99834757,
+          "legal_cap_ok": true
+        }
+      }
+    },
+    {
+      "gate": "tokenizer_provenance",
+      "passed": true,
+      "checks": [
+        {
+          "check": "provenance_manifest",
+          "status": "PASS",
+          "message": "Loaded /workspace/lrt/babylm_v2/tokenizers/unigram_32k/provenance.json"
+        },
+        {
+          "check": "provenance_sha256:bnc_spoken.train.txt",
+          "status": "PASS",
+          "message": "SHA-256 verified (8f3042f4104cf356...)"
+        },
+        {
+          "check": "provenance_sha256:childes.train.txt",
+          "status": "PASS",
+          "message": "SHA-256 verified (c898c0a44f4380ce...)"
+        },
+        {
+          "check": "provenance_sha256:gutenberg.train.txt",
+          "status": "PASS",
+          "message": "SHA-256 verified (4ddcf5774a794729...)"
+        },
+        {
+          "check": "provenance_sha256:open_subtitles.train.txt",
+          "status": "PASS",
+          "message": "SHA-256 verified (9b21adecf57dd97f...)"
+        },
+        {
+          "check": "provenance_sha256:simple_wiki.train.txt",
+          "status": "PASS",
+          "message": "SHA-256 verified (0ac614aa069ea390...)"
+        },
+        {
+          "check": "provenance_sha256:switchboard.train.txt",
+          "status": "PASS",
+          "message": "SHA-256 verified (89c99649777be2f7...)"
+        },
+        {
+          "check": "provenance_coverage",
+          "status": "PASS",
+          "message": "All 6 official train_10M files matched with exact SHA-256"
+        },
+        {
+          "check": "provenance_word_count",
+          "status": "PASS",
+          "message": "Total provenance words = 10,000,000 <= 10,000,000"
+        },
+        {
+          "check": "tokenizer_load",
+          "status": "PASS",
+          "message": "Loaded cleanly (vocab_size=32768, class=TokenizersBackend)"
+        },
+        {
+          "check": "special_tokens",
+          "status": "PASS",
+          "message": "bos=0, eos=1, pad=2, unk=3"
+        },
+        {
+          "check": "tokenizer_unk",
+          "status": "PASS",
+          "message": "0 UNK tokens on ASCII English test sentences"
+        },
+        {
+          "check": "tokenizer_roundtrip",
+          "status": "PASS",
+          "message": "Exact round-trip decode on all English test sentences"
+        },
+        {
+          "check": "reading_no_trailing_eos",
+          "status": "PASS",
+          "message": "tokenizer(sentence) does NOT append trailing EOS"
+        },
+        {
+          "check": "auto_bos_first_word_scoring",
+          "status": "PASS",
+          "message": "tokenizer(sentence) prepends bos_token_id=0 (word-0 BLiMP-Supp & AoA scored!)"
+        },
+        {
+          "check": "glue_pair_separator",
+          "status": "PASS",
+          "message": "tokenizer(A, B) inserts eos_token_id=1 between sentence pairs (MRPC/QQP/RTE/MNLI clean!)"
+        },
+        {
+          "check": "newline_preservation",
+          "status": "PASS",
+          "message": "Newline '\\n' encodes with 0 UNK and round-trips cleanly (BLiMP-Supp dialogue safe)"
+        },
+        {
+          "check": "reading_prefix_space_alignment",
+          "status": "PASS",
+          "message": "tokenizer('the') == continuation of 'Arthur placed the' ([265]) -> Reading get_p2 aligned!"
+        }
+      ],
+      "warnings": [],
+      "details": {
+        "vocab_size": 32768,
+        "special_tokens": {
+          "bos_token": "<|bos|>",
+          "bos_token_id": 0,
+          "eos_token": "<|eos|>",
+          "eos_token_id": 1,
+          "pad_token": "<|pad|>",
+          "pad_token_id": 2,
+          "unk_token": "<|unk|>",
+          "unk_token_id": 3
+        },
+        "glue_pair_separator": {
+          "pair_ids": [
+            0,
+            275,
+            267,
+            265,
+            1935,
+            909,
+            269,
+            1,
+            312,
+            1935,
+            283,
+            909,
+            260
+          ],
+          "has_mid_eos": true
+        },
+        "newline_check": {
+          "ids": [
+            1395,
+            260,
+            14,
+            7207,
+            322,
+            260
+          ],
+          "decoded": "Hello.\nHi there.",
+          "has_unk": false
+        },
+        "reading_tokenization_check": {
+          "prefix_ids": [
+            3590,
+            2336
+          ],
+          "full_ids": [
+            3590,
+            2336,
+            265
+          ],
+          "continuation_ids": [
+            265
+          ],
+          "bare_word_ids": [
+            265
+          ],
+          "space_word_ids": [
+            261,
+            265
+          ],
+          "bare_matches_continuation": true
+        }
+      }
+    },
+    {
+      "gate": "hf_export_isolated_python_I",
+      "passed": false,
+      "checks": [
+        {
+          "check": "hf_standalone_files",
+          "status": "PASS",
+          "message": "config.json auto_map and standalone .py files present (['AutoConfig', 'AutoModel', 'AutoModelForCausalLM'])"
+        },
+        {
+          "check": "python_I_isolation",
+          "status": "PASS",
+          "message": "Isolated python -I cwd=/tmp/babylm_isolated_verify_zx_u0gee, sys.path[0]='/usr/lib/python312.zip'"
+        },
+        {
+          "check": "auto_config",
+          "status": "PASS",
+          "message": "Loaded HyperDeltaV25HFConfig (model_type=hyperdelta_v25, d=576, V=32768)"
+        },
+        {
+          "check": "arch_causal",
+          "status": "PASS",
+          "message": "Config is_causal == True"
+        },
+        {
+          "check": "auto_tokenizer",
+          "status": "PASS",
+          "message": "Loaded TokenizersBackend (len=32768)"
+        },
+        {
+          "check": "automodel_no_logits_attr",
+          "status": "PASS",
+          "message": "AutoModel instance has NO `.logits` attribute"
+        },
+        {
+          "check": "arch_bookend_window",
+          "status": "PASS",
+          "message": "Constant local bookend_window=512 <= 512 (strictly O(N) compute, O(1) KV cache)"
+        },
+        {
+          "check": "arch_no_quadratic_attention",
+          "status": "PASS",
+          "message": "Zero global quadratic attention modules; bounded windows=[('core.prelude_blocks.0', 512), ('core.core_blocks.0', 512), ('core.core_blocks.1', 512), ('core.core_blocks.2', 512), ('core.core_blocks.3', 512), ('core.core_blocks.4', 512), ('core.core_blocks.5', 512), ('core.core_blocks.6', 512), ('core.core_blocks.7', 512), ('core.coda_blocks.0', 512)]"
+        },
+        {
+          "check": "arch_o1_state",
+          "status": "PASS",
+          "message": "O(1) streaming state verified: L_pre=1, L_core=8, L_coda=1, H=6, dh=96, m_slots=0, d_w=0, W=512 (constant independent of N)"
+        },
+        {
+          "check": "eval_depth_sanity",
+          "status": "PASS",
+          "message": "Exported eval_num_steps=3 consistent with L_core=8, train_t=2"
+        },
+        {
+          "check": "automodel_output_no_logits",
+          "status": "PASS",
+          "message": "AutoModel output (BaseModelOutput) has NO `.logits` attribute"
+        },
+        {
+          "check": "automodel_last_hidden_state",
+          "status": "PASS",
+          "message": "last_hidden_state shape=(2, 17, 576), all finite"
+        },
+        {
+          "check": "base_train_eval_k_consistency",
+          "status": "FAIL",
+          "message": "AutoModel train()/eval() K-world/branch mismatch (dropout=0): train_vs_eval=3.449e+00, train_nondet=4.808e+00 \u2014 fix modeling_hyperdelta_v25.py or set LRT_EVAL_K=1 for GLUE!"
+        },
+        {
+          "check": "causallm_has_logits",
+          "status": "PASS",
+          "message": "logits shape=(2, 17, 32768), loss=13.9701, all finite, single-pass zero-CoT"
+        },
+        {
+          "check": "lrt_eval_t_override",
+          "status": "PASS",
+          "message": "LRT_EVAL_T=1 vs 2 changed logits by max_abs_diff=1.5077e+00"
+        },
+        {
+          "check": "left_pad_invariance",
+          "status": "PASS",
+          "message": "PASS across N=[1, 7, 31, 32, 33, 64, 128, 256] x P=[1, 5, 32, 64] + mixed batches: max_abs_diff LM=8.464e-06, Base=7.629e-06 <= 1.0e-04"
+        },
+        {
+          "check": "right_pad_invariance",
+          "status": "PASS",
+          "message": "PASS across N=[1, 7, 31, 32, 33, 64, 128, 256] x P=[1, 5, 32, 64] + mixed batches: max_abs_diff LM=8.583e-06, Base=7.629e-06 <= 1.0e-04"
+        },
+        {
+          "check": "zeroshot_smoke",
+          "status": "PASS",
+          "message": "Zero-shot causal logprobs finite across 2 minimal pairs"
+        },
+        {
+          "check": "reading_smoke",
+          "status": "PASS",
+          "message": "Reading get_p2 smoke test finite & positive across 3 items"
+        }
+      ],
+      "warnings": [],
+      "details": {
+        "architecture": {
+          "d_model": 576,
+          "n_heads": 6,
+          "head_dim": 96,
+          "n_prelude_layers": 1,
+          "n_core_layers": 8,
+          "n_coda_layers": 1,
+          "n_windowed_attn_modules": 10,
+          "m_slots": 0,
+          "d_w": 0,
+          "n_ws_heads": 0,
+          "bookend_window": 512,
+          "eval_num_steps": 3,
+          "eval_k": 1,
+          "o1_state_floats_estimate": 3391488,
+          "total_params": 59437116
+        },
+        "base_train_eval_k_consistency": {
+          "train_vs_eval_max_abs_diff": 3.449004650115967,
+          "train_determinism_max_abs_diff": 4.807867050170898,
+          "lrt_eval_k_env": null
+        },
+        "lrt_eval_t_diff_1_vs_2": 1.5076792240142822,
+        "left_pad_invariance": {
+          "lengths_tested": [
+            1,
+            7,
+            31,
+            32,
+            33,
+            64,
+            128,
+            256
+          ],
+          "pad_counts_tested": [
+            1,
+            5,
+            32,
+            64
+          ],
+          "worst_lm_max_abs_diff": 8.463859558105469e-06,
+          "worst_base_max_abs_diff": 7.62939453125e-06,
+          "worst_case": "MixedLeftBatch N=128/64",
+          "tolerance": 0.0001
+        },
+        "right_pad_invariance": {
+          "lengths_tested": [
+            1,
+            7,
+            31,
+            32,
+            33,
+            64,
+            128,
+            256
+          ],
+          "pad_counts_tested": [
+            1,
+            5,
+            32,
+            64
+          ],
+          "worst_lm_max_abs_diff": 8.58306884765625e-06,
+          "worst_base_max_abs_diff": 7.62939453125e-06,
+          "worst_case": "RightLM N=1, P=5",
+          "tolerance": 0.0001
+        },
+        "zeroshot_smoke": [
+          {
+            "good_sum": -22.91815757751465,
+            "bad_sum": -26.157922744750977,
+            "good_mean": -4.58363151550293,
+            "bad_mean": -5.231584548950195
+          },
+          {
+            "good_sum": -22.14703941345215,
+            "bad_sum": -37.3740234375,
+            "good_mean": -2.7683799266815186,
+            "bad_mean": -4.6717529296875
+          }
+        ],
+        "reading_smoke": [
+          {
+            "ctx": "Arthur placed",
+            "word": "the",
+            "target_ids": [
+              265
+            ],
+            "p0": 0.2377786636352539,
+            "surprisal": 1.4364150227405743
+          },
+          {
+            "ctx": "Finally Maria sat down with a",
+            "word": "cup",
+            "target_ids": [
+              1079
+            ],
+            "p0": 0.0014181524747982621,
+            "surprisal": 6.558400328586454
+          },
+          {
+            "ctx": "She wound up",
+            "word": "talking",
+            "target_ids": [
+              713
+            ],
+            "p0": 7.797340003889985e-06,
+            "surprisal": 11.761727907573334
+          }
+        ]
+      }
+    },
+    {
+      "gate": "submission_json_check_validity",
+      "passed": true,
+      "checks": [
+        {
+          "check": "entity_tracking_filtered_key",
+          "status": "PASS",
+          "message": "Top-level `entity_tracking_filtered` present (will NOT be zeroed by leaderboard)"
+        },
+        {
+          "check": "task_global_piqa_parallel",
+          "status": "PASS",
+          "message": "global_piqa_parallel: 103/103 valid str predictions"
+        },
+        {
+          "check": "task_global_piqa_nonparallel",
+          "status": "PASS",
+          "message": "global_piqa_nonparallel: 100/100 valid str predictions"
+        },
+        {
+          "check": "task_blimp",
+          "status": "PASS",
+          "message": "`blimp`: all 67/67 subtasks valid"
+        },
+        {
+          "check": "task_blimp_supplement",
+          "status": "PASS",
+          "message": "`blimp_supplement`: all 5/5 subtasks valid"
+        },
+        {
+          "check": "task_ewok",
+          "status": "PASS",
+          "message": "`ewok`: all 11/11 subtasks valid"
+        },
+        {
+          "check": "task_entity_tracking_filtered",
+          "status": "PASS",
+          "message": "`entity_tracking_filtered`: all 18/18 subtasks valid"
+        },
+        {
+          "check": "task_comps",
+          "status": "PASS",
+          "message": "`comps`: all 4/4 subtasks valid"
+        },
+        {
+          "check": "task_glue",
+          "status": "PASS",
+          "message": "`glue`: all 7/7 subtasks valid"
+        },
+        {
+          "check": "task_reading",
+          "status": "PASS",
+          "message": "`reading`: all 1/1 subtasks valid"
+        }
+      ],
+      "warnings": [],
+      "details": {
+        "subtask_coverage": {
+          "blimp": "67/67",
+          "blimp_supplement": "5/5",
+          "ewok": "11/11",
+          "entity_tracking_filtered": "18/18",
+          "comps": "4/4",
+          "glue": "7/7",
+          "reading": "1/1"
+        }
+      }
+    }
+  ],
+  "eval_scores": null
+}

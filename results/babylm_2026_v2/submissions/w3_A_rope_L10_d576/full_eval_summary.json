@@ -1,0 +1,45 @@
+{
+  "timestamp_utc": "2026-12-30 07:24:51 UTC",
+  "run_tag": "w3_A_rope_L10_d576",
+  "model_stem": "w3_A_rope_L10_d576",
+  "eval_T": "default",
+  "mode": "full",
+  "zeroshot_done": 6,
+  "zeroshot_6_mean": 50.62,
+  "glue_done": 7,
+  "glue_avg": 68.9,
+  "nlp_average": 53.23,
+  "projected_nlp_average": {
+    "glue_66": 52.81,
+    "glue_68": 53.1,
+    "glue_69": 53.24,
+    "glue_70": 53.39
+  },
+  "tasks": {
+    "blimp": 75.83,
+    "blimp_supplement": 65.65,
+    "ewok": 53.19,
+    "entity_tracking": 15.73,
+    "comps": 54.22,
+    "global_piqa": 39.08,
+    "glue": 68.9
+  },
+  "global_piqa_subtasks": {
+    "parallel": 28.16,
+    "nonparallel": 50.0
+  },
+  "glue_subtasks": {
+    "boolq": 68.38,
+    "mnli": 60.74,
+    "mrpc": 85.23,
+    "multirc": 65.43,
+    "qqp": 71.64,
+    "rte": 65.47,
+    "wsc": 65.38
+  },
+  "reading": {
+    "average": 4.4,
+    "eye_tracking": 5.6,
+    "spr": 3.2
+  }
+}

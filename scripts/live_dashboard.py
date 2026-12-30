@@ -24,6 +24,7 @@ import os
 os.environ["CUDA_VISIBLE_DEVICES"] = ""
 
 import argparse
+import base64
 import glob
 import json
 import math
@@ -59,6 +60,8 @@ RESULTS_DIR = PROJECT_ROOT / "results"
 PUBLIC_SOTA_DIR = RESULTS_DIR / "public_sota"
 REASONING_BENCH_DIR = RESULTS_DIR / "reasoning_benchmarks"
 HYPERDELTA_125M_DIR = RESULTS_DIR / "hyperdelta_125m"
+BABYLM_DIR = RESULTS_DIR / "babylm_2026"
+BABYLM_V2_DIR = RESULTS_DIR / "babylm_2026_v2"
 GPU_LOCK_INFO_PATH = PROJECT_ROOT / ".gpu.lock.info"
 FIGURES_DIR = PROJECT_ROOT / "analysis" / "figures"
 LM_DATA_DIR = PROJECT_ROOT / "data" / "lm"
@@ -71,6 +74,202 @@ CANONICAL_ID_PREFIXES = {
     "s5_group": "d4a189ff",
     "language_modeling": "30abd775",
 }
+
+
+# ---------------------------------------------------------------------------
+# Lightweight Local Colab Wave 1 Status Reader (zero blocking calls)
+# ---------------------------------------------------------------------------
+_ACTIVE_STATUS_STATES = {
+    "running",
+    "training",
+    "evaluating",
+    "eval",
+    "exporting",
+    "active",
+    "live",
+    "starting",
+    "booting",
+    "uploading",
+    "downloading",
+}
+_INACTIVE_STATUS_STATES = {
+    "stopped",
+    "complete",
+    "completed",
+    "done",
+    "finished",
+    "idle",
+    "failed",
+    "error",
+    "cancelled",
+    "canceled",
+}
+
+
+def _parse_utc_epoch(raw_ts: Any, fallback_mtime: float) -> float:
+    if isinstance(raw_ts, (int, float)) and math.isfinite(float(raw_ts)) and float(raw_ts) > 1e8:
+        return float(raw_ts)
+    if isinstance(raw_ts, str) and raw_ts.strip():
+        s = raw_ts.strip()
+        for fmt in ("%Y-%m-%dT%H:%M:%SZ", "%Y-%m-%d %H:%M:%S UTC", "%Y-%m-%dT%H:%M:%S.%fZ"):
+            try:
+                return datetime.strptime(s, fmt).replace(tzinfo=timezone.utc).timestamp()
+            except Exception:
+                pass
+        try:
+            dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt.timestamp()
+        except Exception:
+            pass
+    return fallback_mtime
+
+
+def _infer_host_from_gpu(raw_host: str, gpu_name: str, default_host: str = "Colab") -> str:
+    h = (raw_host or "").strip()
+    if h:
+        return h
+    g = (gpu_name or "").lower()
+    if "h100" in g:
+        return "Colab H100"
+    if "rtx pro 6000" in g or "blackwell" in g or re.search(r"\bg4\b", g):
+        return "Colab G4"
+    if "a100" in g:
+        return "Colab A100"
+    if "l4" in g:
+        return "Colab L4"
+    if "3090" in g:
+        return "2x RTX 3090"
+    return default_host
+
+
+def scan_colab_live_statuses() -> Tuple[Dict[str, Dict[str, Any]], List[Dict[str, Any]]]:
+    """Read local `results/babylm_2026_v2/*/live_status.json` heartbeats with zero blocking calls.
+
+    Returns:
+      - by_run_id: normalized status dict for every run with a `live_status.json`
+      - active_colab_nodes: only fresh, active Colab GPU nodes for the Fleet Strip
+        (automatically empties when runs finish/stop or go stale)
+    """
+    by_run_id: Dict[str, Dict[str, Any]] = {}
+    active_nodes: List[Dict[str, Any]] = []
+    if not BABYLM_V2_DIR.exists():
+        return by_run_id, active_nodes
+
+    now_ts = time.time()
+
+    def _pf(v: Any) -> Optional[float]:
+        if v is None:
+            return None
+        if isinstance(v, (int, float)):
+            return float(v) if math.isfinite(float(v)) else None
+        m = re.search(r"[-+]?\d+(?:\.\d+)?", str(v))
+        return float(m.group(0)) if m else None
+
+    for run_dir in sorted(BABYLM_V2_DIR.iterdir()):
+        if not run_dir.is_dir() or run_dir.name.startswith("."):
+            continue
+        candidates = [run_dir / "live_status.json", run_dir / "train" / "live_status.json"]
+        existing = [p for p in candidates if p.is_file()]
+        if not existing:
+            continue
+        fp = max(existing, key=lambda p: p.stat().st_mtime)
+        try:
+            st = fp.stat()
+            raw = json.loads(fp.read_text(encoding="utf-8", errors="replace"))
+            if not isinstance(raw, dict):
+                continue
+        except Exception:
+            continue
+
+        run_id = str(raw.get("run_id") or raw.get("run_name") or run_dir.name).strip()
+        updated_epoch = _parse_utc_epoch(
+            raw.get("updated_epoch") if raw.get("updated_epoch") is not None else raw.get("updated_utc"),
+            st.st_mtime,
+        )
+        age_s = max(0.0, now_ts - updated_epoch)
+        stale_after = _pf(raw.get("stale_after_sec")) or 300.0
+        raw_state = str(raw.get("state") or raw.get("status") or "").strip().lower()
+        explicit_active = raw.get("active")
+        if raw_state in _INACTIVE_STATUS_STATES or explicit_active is False:
+            is_active = False
+        elif raw_state in _ACTIVE_STATUS_STATES or explicit_active is True:
+            is_active = age_s <= stale_after
+        else:
+            is_active = False
+
+        gpu_blk = raw.get("gpu") if isinstance(raw.get("gpu"), dict) else (
+            raw.get("gpu_telemetry") if isinstance(raw.get("gpu_telemetry"), dict) else {}
+        )
+        gpu_name = str(raw.get("gpu_name") or gpu_blk.get("gpu_name") or gpu_blk.get("name") or "").strip()
+        short_gpu = re.sub(r"^NVIDIA\s+(?:GeForce\s+)?", "", gpu_name, flags=re.I).strip() if gpu_name else ""
+        util_v = _pf(raw.get("util_pct") if raw.get("util_pct") is not None else (gpu_blk.get("util_pct") if gpu_blk.get("util_pct") is not None else gpu_blk.get("util")))
+        mem_u = _pf(raw.get("mem_used_mib") if raw.get("mem_used_mib") is not None else gpu_blk.get("mem_used_mib"))
+        if mem_u is None:
+            mu_gb = _pf(raw.get("mem_used_gb") if raw.get("mem_used_gb") is not None else gpu_blk.get("mem_used_gb"))
+            if mu_gb is not None:
+                mem_u = mu_gb * 1024.0
+        mem_t = _pf(raw.get("mem_total_mib") if raw.get("mem_total_mib") is not None else gpu_blk.get("mem_total_mib"))
+        if mem_t is None:
+            mt_gb = _pf(raw.get("mem_total_gb") if raw.get("mem_total_gb") is not None else gpu_blk.get("mem_total_gb"))
+            if mt_gb is not None:
+                mem_t = mt_gb * 1024.0
+        mem_pct = _pf(raw.get("mem_pct") if raw.get("mem_pct") is not None else gpu_blk.get("mem_pct"))
+        if mem_pct is None and mem_u is not None and mem_t and mem_t > 0:
+            mem_pct = round(100.0 * mem_u / mem_t, 1)
+        temp_c = _pf(raw.get("temp_c") if raw.get("temp_c") is not None else (gpu_blk.get("temp_c") if gpu_blk.get("temp_c") is not None else gpu_blk.get("temp")))
+        power_w = _pf(raw.get("power_w") if raw.get("power_w") is not None else gpu_blk.get("power_w"))
+        cu_hr = _pf(raw.get("cu_per_hr") if raw.get("cu_per_hr") is not None else raw.get("usage_rate_hr"))
+        host = _infer_host_from_gpu(str(raw.get("host") or ""), gpu_name, default_host="Colab")
+        session_name = str(raw.get("session_name") or raw.get("session") or "").strip()
+
+        norm = {
+            "run_id": run_id,
+            "session_name": session_name,
+            "host": host,
+            "state": raw_state or ("running" if is_active else "stopped"),
+            "phase": str(raw.get("phase") or raw_state or "").strip(),
+            "is_active": is_active,
+            "is_stale": age_s > stale_after,
+            "age_s": round(age_s, 1),
+            "stale_after_sec": stale_after,
+            "updated_utc": datetime.fromtimestamp(updated_epoch, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
+            "updated_epoch": round(updated_epoch, 1),
+            "gpu_name": gpu_name or host,
+            "short_name": short_gpu or host.replace("Colab ", ""),
+            "util_pct": round(util_v, 1) if util_v is not None else None,
+            "util_str": f"{int(round(util_v))}%" if util_v is not None else "—",
+            "mem_used_mib": round(mem_u, 1) if mem_u is not None else None,
+            "mem_total_mib": round(mem_t, 1) if mem_t is not None else None,
+            "mem_pct": round(mem_pct, 1) if mem_pct is not None else None,
+            "temp_c": round(temp_c, 1) if temp_c is not None else None,
+            "power_w": round(power_w, 1) if power_w is not None else None,
+            "cu_per_hr": round(cu_hr, 2) if cu_hr is not None else None,
+            "step": int(raw["step"]) if raw.get("step") is not None else None,
+            "max_steps": int(raw["max_steps"]) if raw.get("max_steps") is not None else None,
+            "words_exposed": int(raw["words_exposed"]) if raw.get("words_exposed") is not None else None,
+            "max_words": int(raw["max_words"]) if raw.get("max_words") is not None else None,
+            "progress_pct": _pf(raw.get("progress_pct")),
+            "tok_per_sec": _pf(raw.get("tok_per_sec") if raw.get("tok_per_sec") is not None else raw.get("tokens_per_sec")),
+            "eta_sec": _pf(raw.get("eta_sec")),
+            "latest_train_loss": _pf(raw.get("latest_train_loss") if raw.get("latest_train_loss") is not None else raw.get("train_loss")),
+            "best_dev_ppl": _pf(raw.get("best_dev_ppl")),
+            "best_dev_word_ppl": _pf(raw.get("best_dev_word_ppl")),
+            "best_bpb": _pf(raw.get("best_bpb") if raw.get("best_bpb") is not None else raw.get("best_dev_bpb")),
+            "best_T": int(raw["best_T"]) if raw.get("best_T") is not None else None,
+            "active_tasks": raw.get("active_tasks") if isinstance(raw.get("active_tasks"), list) else [],
+            "active_task_details": raw.get("active_task_details") if isinstance(raw.get("active_task_details"), dict) else {},
+            "latest_line": str(raw.get("latest_line") or "").strip()[:220],
+        }
+        by_run_id[run_id] = norm
+        is_colab_host = ("colab" in host.lower()) or bool(session_name) or (cu_hr is not None) or (
+            "3090" not in host.lower() and "local" not in host.lower()
+        )
+        if is_active and is_colab_host:
+            active_nodes.append(norm)
+
+    return by_run_id, active_nodes
 
 
 # ---------------------------------------------------------------------------
@@ -245,7 +444,17 @@ class ColabPoller:
         fresh_remote_125m: Optional[Dict[str, Any]] = None
         fresh_remote_evo: Optional[Dict[str, Any]] = None
         fresh_remote_rsi: Optional[Dict[str, Any]] = None
+        _, active_v2_nodes = scan_colab_live_statuses()
+        v2_sess_names = {
+            str(n.get("session_name") or "").strip().lower()
+            for n in active_v2_nodes
+            if n.get("session_name")
+        }
         for sess in sessions:
+            sname_l = str(sess.get("name") or "").strip().lower()
+            if sname_l in v2_sess_names or sname_l.startswith(("w1_", "w1-", "babylm")):
+                sess["managed_by_v2"] = True
+                continue
             rc_t, out_t, err_t = self._run_cmd(
                 [str(COLAB_EXE), "ssh", "-s", sess["name"], "--", ssh_cmd],
                 timeout=14.0,
@@ -808,8 +1017,295 @@ class RemoteSSHGPUPoller:
             "progress_files": {},
             "log_lines": [],
         }
+        self._remote_babylm: Dict[str, Any] = {
+            "session": self.custom_label or "remote-ssh",
+            "updated_utc": None,
+            "progress_rows": [],
+            "eval_summary": None,
+            "log_lines": [],
+        }
+        self._remote_babylm_v2: Dict[str, Any] = {
+            "session": self.custom_label or "remote-ssh",
+            "updated_utc": None,
+            "now_epoch": None,
+            "runs": {},
+            "eval_results": {},
+            "run1_raw_eval": None,
+            "run1_train_summary": None,
+            "run1_run_config": None,
+        }
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._loop, name="remote-ssh-gpu-poller", daemon=True)
+
+    _REMOTE_BABYLM_V2_SCAN_PY = r"""
+import json, os, re, sys, time
+from pathlib import Path
+
+wd = Path(os.path.expanduser(sys.argv[2] if len(sys.argv) > 2 else "~/lrt"))
+now_ts = time.time()
+
+def _rjson(p):
+    try:
+        if p.is_file():
+            obj = json.loads(p.read_text(encoding="utf-8", errors="replace"))
+            return obj if isinstance(obj, dict) else None
+    except Exception:
+        pass
+    return None
+
+def _light_cfg(p):
+    obj = _rjson(p)
+    if not obj:
+        return None
+    out = {}
+    for k in ("run_name", "model_name", "arch_version", "params", "optimizer", "world_size", "total_steps_budget", "est_final_words_budget", "hard_max_epochs"):
+        if k in obj:
+            out[k] = obj[k]
+    mc = obj.get("model_config")
+    if isinstance(mc, dict):
+        out["model_config"] = {k: mc.get(k) for k in ("vocab_size", "d_model", "n_heads", "d_ff", "max_seq_len", "dropout", "num_steps") if k in mc}
+        if isinstance(mc.get("extra"), dict):
+            out["model_config"]["extra"] = {k: mc["extra"].get(k) for k in ("k_train", "k_eval", "bookend_window", "d_w", "n_ws_heads", "m_slots") if k in mc["extra"]}
+    ag = obj.get("args")
+    if isinstance(ag, dict):
+        out["args"] = {k: ag.get(k) for k in ("preset", "seq_len", "max_words", "optimizer", "curriculum_mode", "muon_lr", "adam_lr", "dropout") if k in ag}
+    dm = obj.get("data_manifest")
+    if isinstance(dm, dict) and isinstance(dm.get("dev"), dict) and dm["dev"].get("tokens_per_word") is not None:
+        out["dev_tokens_per_word"] = dm["dev"]["tokens_per_word"]
+    return out
+
+def _decimate_jsonl(p, max_pts=320):
+    rows = []
+    try:
+        for ln in p.read_text(encoding="utf-8", errors="replace").splitlines():
+            s = ln.strip()
+            if s.startswith("{"):
+                try:
+                    o = json.loads(s)
+                    if isinstance(o, dict):
+                        rows.append(o)
+                except Exception:
+                    pass
+    except Exception:
+        return []
+    if len(rows) <= max_pts:
+        return rows
+    keep = {0, len(rows) - 1}
+    for i, r in enumerate(rows):
+        if r.get("dev_ppl_by_T") or r.get("dev_word_ppl_by_T") or r.get("dev_bpb_by_T"):
+            keep.add(i)
+    rem_slots = max(2, max_pts - len(keep))
+    stride = max(1.0, float(len(rows) - 1) / float(rem_slots))
+    idx = 0.0
+    while int(round(idx)) < len(rows):
+        keep.add(int(round(idx)))
+        idx += stride
+    return [rows[i] for i in sorted(keep)]
+
+def _tail_log(paths, max_lines=80):
+    existing = []
+    for p in paths:
+        try:
+            if p.is_file():
+                existing.append((p.stat().st_mtime, p))
+        except Exception:
+            pass
+    if not existing:
+        return [], None
+    existing.sort(key=lambda x: x[0], reverse=True)
+    mt, best = existing[0]
+    try:
+        sz = best.stat().st_size
+        with open(best, "rb") as f:
+            if sz > 32768:
+                f.seek(sz - 32768)
+            chunk = f.read().decode("utf-8", errors="replace")
+        lines = [ln.rstrip("\r\n") for ln in chunk.splitlines() if ln.strip()][-max_lines:]
+        return lines, mt
+    except Exception:
+        return [], mt
+
+def _parse_avg(p):
+    try:
+        if not p.is_file():
+            return None
+        lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
+        for i, ln in enumerate(lines):
+            if ln.strip().startswith("### AVERAGE") and i + 1 < len(lines):
+                return round(float(lines[i + 1].strip()), 2)
+    except Exception:
+        pass
+    return None
+
+def _parse_ft(p, metric):
+    try:
+        if not p.is_file():
+            return None
+        for ln in p.read_text(encoding="utf-8", errors="replace").splitlines():
+            k, _, v = ln.partition(":")
+            if k.strip() == metric:
+                val = float(v.strip())
+                return round(val * 100.0 if val <= 1.05 else val, 2)
+    except Exception:
+        pass
+    return None
+
+def _parse_reading(p):
+    try:
+        if not p.is_file():
+            return None, None, None
+        rt = spr = None
+        for ln in p.read_text(encoding="utf-8", errors="replace").splitlines():
+            m = re.search(r"(-?\d+(?:\.\d+)?)", ln)
+            if not m:
+                continue
+            low = ln.lower()
+            if "eye tracking" in low:
+                rt = round(float(m.group(1)), 2)
+            elif "self-paced reading" in low:
+                spr = round(float(m.group(1)), 2)
+        avg = round((rt + spr) / 2.0, 2) if (rt is not None and spr is not None) else None
+        return avg, rt, spr
+    except Exception:
+        return None, None, None
+
+def _parse_raw_root(raw_dir):
+    if not raw_dir.is_dir():
+        return None
+    main_dirs = []
+    if (raw_dir / "main").is_dir():
+        main_dirs.append(raw_dir / "main")
+    else:
+        for sub in sorted(raw_dir.iterdir()):
+            if sub.is_dir() and (sub / "main").is_dir():
+                main_dirs.append(sub / "main")
+    if not main_dirs:
+        return None
+    root = max(main_dirs, key=lambda d: d.stat().st_mtime)
+    zs = root / "zero_shot" / "causal"
+    ft = root / "finetune"
+    gp_par = _parse_avg(zs / "global_piqa_parallel" / "global_piqa_parallel" / "best_temperature_report.txt")
+    gp_non = _parse_avg(zs / "global_piqa_nonparallel" / "global_piqa_nonparallel" / "best_temperature_report.txt")
+    gpiqa = round((gp_par + gp_non) / 2.0, 2) if (gp_par is not None and gp_non is not None) else None
+    tasks = {
+        "blimp": _parse_avg(zs / "blimp" / "blimp_filtered" / "best_temperature_report.txt"),
+        "blimp_supp": _parse_avg(zs / "blimp" / "supplement_filtered" / "best_temperature_report.txt"),
+        "ewok": _parse_avg(zs / "ewok" / "ewok_filtered" / "best_temperature_report.txt"),
+        "entity_tracking": _parse_avg(zs / "entity_tracking" / "entity_tracking" / "best_temperature_report.txt"),
+        "comps": _parse_avg(zs / "comps" / "comps" / "best_temperature_report.txt"),
+        "global_piqa": gpiqa,
+    }
+    gm = {"boolq": "accuracy", "mnli": "accuracy", "mrpc": "f1", "multirc": "accuracy", "qqp": "f1", "rte": "accuracy", "wsc": "accuracy"}
+    glue_sub = {t: _parse_ft(ft / t / "results.txt", m) for t, m in gm.items()}
+    gvals = [v for v in glue_sub.values() if v is not None]
+    tasks["glue"] = round(sum(gvals) / 7.0, 2) if len(gvals) == 7 else None
+    r_avg, r_rt, r_spr = _parse_reading(zs / "reading" / "report.txt")
+    if all(v is None for v in tasks.values()) and not gvals and r_avg is None:
+        return None
+    return {
+        "tasks": tasks,
+        "glue_subtasks": glue_sub,
+        "global_piqa_subtasks": {"parallel": gp_par, "nonparallel": gp_non},
+        "reading": {"average": r_avg, "eye_tracking": r_rt, "spr": r_spr},
+    }
+
+def _detect_active_eval_tasks(log_dir):
+    active = []
+    details = {}
+    if not log_dir.is_dir():
+        return active, details
+    for lp in sorted(log_dir.glob("*.log")):
+        try:
+            age = now_ts - lp.stat().st_mtime
+            if age > 240.0:
+                continue
+            txt = lp.read_text(encoding="utf-8", errors="replace")[-16384:]
+            if "] DONE" in txt[-240:]:
+                continue
+            cur = None
+            for ln in txt.splitlines():
+                m = re.search(r"->\s*GLUE\s+([a-z0-9_]+)", ln, re.I)
+                if m:
+                    cur = m.group(1).lower()
+            if cur:
+                if cur not in active:
+                    active.append(cur)
+                gpu_m = re.search(r"gpu(\d+)", lp.name, re.I)
+                det = {"age_s": round(age, 1)}
+                if gpu_m:
+                    det["gpu"] = gpu_m.group(1)
+                ep_m = re.findall(r"(?:epoch|ep)[\s:=]+(\d+)\s*/\s*(\d+)", txt[-2000:], re.I)
+                if ep_m:
+                    c_e, t_e = int(ep_m[-1][0]), max(1, int(ep_m[-1][1]))
+                    det["pct"] = round(100.0 * c_e / t_e, 1)
+                details[cur] = det
+        except Exception:
+            pass
+    return active, details
+
+out = {
+    "now_epoch": round(now_ts, 2),
+    "runs": {},
+    "eval_results": {},
+    "run1_raw_eval": _parse_raw_root(wd / "babylm" / "babylm-eval" / "strict" / "results" / "hdv23_52m_muon"),
+    "run1_train_summary": _rjson(wd / "babylm" / "runs" / "hdv23_52m_muon" / "train_summary.json"),
+    "run1_run_config": _light_cfg(wd / "babylm" / "runs" / "hdv23_52m_muon" / "run_config.json"),
+}
+
+v2_runs = wd / "babylm_v2" / "runs"
+if v2_runs.is_dir():
+    for d in sorted(v2_runs.iterdir()):
+        if not d.is_dir() or d.name.startswith("."):
+            continue
+        pfiles = sorted(
+            list(d.glob("*progress*.jsonl")) + list(d.glob("train/*progress*.jsonl")),
+            key=lambda x: x.stat().st_mtime,
+            reverse=True,
+        )
+        prows = _decimate_jsonl(pfiles[0]) if pfiles else []
+        pmtime = pfiles[0].stat().st_mtime if pfiles else None
+        cfg = _light_cfg(d / "run_config.json") or _light_cfg(d / "train" / "run_config.json")
+        tsum = _rjson(d / "train_summary.json") or _rjson(d / "train" / "train_summary.json")
+        lstat = _rjson(d / "live_status.json") or _rjson(d / "train" / "live_status.json")
+        ev_full = _rjson(d / "eval" / "full_eval_summary.json") or _rjson(d / "full_eval_summary.json")
+        ev_fast = _rjson(d / "eval" / "fast_zeroshot_summary.json") or _rjson(d / "fast_zeroshot_summary.json")
+        ev_raw = _parse_raw_root(d / "eval" / "raw") or _parse_raw_root(d / "raw")
+        logs, lmtime = _tail_log(list(d.glob("*.log")) + list(d.glob("train/*.log")))
+        out["runs"][d.name] = {
+            "run_config": cfg,
+            "train_summary": tsum,
+            "live_status": lstat,
+            "progress_rows": prows,
+            "progress_mtime": pmtime,
+            "eval_full": ev_full,
+            "eval_fast": ev_fast,
+            "eval_raw": ev_raw,
+            "log_lines": logs,
+            "log_mtime": lmtime,
+        }
+
+v2_evals = wd / "babylm_v2" / "eval_results"
+if v2_evals.is_dir():
+    for ed in sorted(v2_evals.iterdir()):
+        if not ed.is_dir() or ed.name.startswith("."):
+            continue
+        ev_full = _rjson(ed / "full_eval_summary.json")
+        ev_fast = _rjson(ed / "fast_zeroshot_summary.json")
+        ev_raw = _parse_raw_root(ed / "raw")
+        logs, lmtime = _tail_log(list(ed.glob("logs/*.log")) + list(ed.glob("*.log")))
+        act, det = _detect_active_eval_tasks(ed / "logs")
+        out["eval_results"][ed.name] = {
+            "eval_full": ev_full,
+            "eval_fast": ev_fast,
+            "eval_raw": ev_raw,
+            "log_lines": logs,
+            "log_mtime": lmtime,
+            "active_tasks": act,
+            "active_task_details": det,
+        }
+
+print(json.dumps(out, separators=(",", ":")))
+"""
 
     def start(self) -> None:
         if self.host:
@@ -825,6 +1321,14 @@ class RemoteSSHGPUPoller:
     def get_remote_rsi(self) -> Dict[str, Any]:
         with self._lock:
             return json.loads(json.dumps(self._remote_rsi))
+
+    def get_remote_babylm(self) -> Dict[str, Any]:
+        with self._lock:
+            return json.loads(json.dumps(self._remote_babylm))
+
+    def get_remote_babylm_v2(self) -> Dict[str, Any]:
+        with self._lock:
+            return json.loads(json.dumps(self._remote_babylm_v2))
 
     @staticmethod
     def _pf(raw: str) -> Optional[float]:
@@ -848,7 +1352,7 @@ class RemoteSSHGPUPoller:
             return f"{short_names[0]} (Remote SSH)"
         return f"{len(gpus)}× GPUs (Remote SSH)"
 
-    def _poll_once(self) -> Tuple[Dict[str, Any], Optional[Dict[str, Any]]]:
+    def _poll_once(self) -> Tuple[Dict[str, Any], Optional[Dict[str, Any]], Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
         now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
         res: Dict[str, Any] = {
             "updated_utc": now,
@@ -864,9 +1368,10 @@ class RemoteSSHGPUPoller:
         }
         if not self.host:
             res["error"] = "Set LRT_REMOTE_SSH_HOST to enable remote SSH GPU telemetry"
-            return res, None
+            return res, None, None, None
 
         wd = self.workdir
+        v2_scan_b64 = base64.b64encode(self._REMOTE_BABYLM_V2_SCAN_PY.encode("utf-8")).decode("ascii")
         ssh_cmd = (
             "nvidia-smi --query-gpu=index,name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw "
             "--format=csv,noheader 2>/dev/null || true; "
@@ -879,6 +1384,20 @@ class RemoteSSHGPUPoller:
             "echo '__REMOTE_RSI_LOG__'; "
             f"if [ -f {wd}/results/reasoning_benchmarks/latent_alphazero_rsi/rsi_run.log ]; then "
             f"tail -n 250 {wd}/results/reasoning_benchmarks/latent_alphazero_rsi/rsi_run.log 2>/dev/null; fi; "
+            "echo '__REMOTE_BABYLM_PROGRESS__'; "
+            f"fblm=$(ls -t {wd}/babylm/runs/*progress*.jsonl {wd}/babylm/runs/*/*progress*.jsonl "
+            f"{wd}/results/babylm_2026/*progress*.jsonl {wd}/results/babylm_2026/*/*progress*.jsonl 2>/dev/null | head -n 1); "
+            "if [ -n \"$fblm\" ]; then tail -n 400 \"$fblm\" 2>/dev/null; fi; "
+            "echo '__REMOTE_BABYLM_EVAL__'; "
+            f"feval=$(ls -t {wd}/babylm/runs/*eval*summary*.json {wd}/babylm/runs/*/*eval*summary*.json {wd}/babylm/runs/results.json {wd}/babylm/runs/*/results.json "
+            f"{wd}/results/babylm_2026/*eval*summary*.json {wd}/results/babylm_2026/*/*eval*summary*.json {wd}/results/babylm_2026/results.json 2>/dev/null | head -n 1); "
+            "if [ -n \"$feval\" ]; then cat \"$feval\" 2>/dev/null; fi; "
+            "echo '__REMOTE_BABYLM_LOG__'; "
+            f"flog=$(ls -t {wd}/babylm/runs/*.log {wd}/babylm/runs/*/*.log {wd}/babylm/runs/*/*/*.log "
+            f"{wd}/results/babylm_2026/*.log {wd}/results/babylm_2026/*/*.log 2>/dev/null | head -n 1); "
+            "if [ -n \"$flog\" ]; then tail -n 120 \"$flog\" 2>/dev/null; fi; "
+            "echo '__REMOTE_BABYLM_V2_JSON__'; "
+            f"python3 -c 'import base64,sys; exec(base64.b64decode(sys.argv[1]))' '{v2_scan_b64}' '{wd}' 2>/dev/null || true; "
             "echo '__REMOTE_END__'"
         )
         try:
@@ -899,24 +1418,28 @@ class RemoteSSHGPUPoller:
                 cwd=str(PROJECT_ROOT),
                 capture_output=True,
                 text=True,
-                timeout=6.0,
+                timeout=8.0,
                 env=env,
             )
         except subprocess.TimeoutExpired:
             res["error"] = "ssh timeout"
-            return res, None
+            return res, None, None, None
         except Exception as e:
             res["error"] = str(e)[:160]
-            return res, None
+            return res, None, None, None
 
         if p.returncode != 0 or "__REMOTE_END__" not in p.stdout:
             res["error"] = (p.stderr or f"ssh rc={p.returncode}").strip()[:160]
-            return res, None
+            return res, None, None, None
 
         body = p.stdout.split("__REMOTE_END__", 1)[0]
         gpu_part, rest1 = body.split("__REMOTE_RSI_SUMMARY__", 1) if "__REMOTE_RSI_SUMMARY__" in body else (body, "")
         sum_part, rest2 = rest1.split("__REMOTE_RSI_PROGRESS__", 1) if "__REMOTE_RSI_PROGRESS__" in rest1 else (rest1, "")
-        prog_part, log_part = rest2.split("__REMOTE_RSI_LOG__", 1) if "__REMOTE_RSI_LOG__" in rest2 else (rest2, "")
+        prog_part, rest3 = rest2.split("__REMOTE_RSI_LOG__", 1) if "__REMOTE_RSI_LOG__" in rest2 else (rest2, "")
+        log_part, rest4 = rest3.split("__REMOTE_BABYLM_PROGRESS__", 1) if "__REMOTE_BABYLM_PROGRESS__" in rest3 else (rest3, "")
+        blm_prog_part, rest5 = rest4.split("__REMOTE_BABYLM_EVAL__", 1) if "__REMOTE_BABYLM_EVAL__" in rest4 else (rest4, "")
+        blm_eval_part, rest6 = rest5.split("__REMOTE_BABYLM_LOG__", 1) if "__REMOTE_BABYLM_LOG__" in rest5 else (rest5, "")
+        blm_log_part, blm_v2_part = rest6.split("__REMOTE_BABYLM_V2_JSON__", 1) if "__REMOTE_BABYLM_V2_JSON__" in rest6 else (rest6, "")
 
         gpus: List[Dict[str, Any]] = []
         for ln in gpu_part.splitlines():
@@ -1014,12 +1537,69 @@ class RemoteSSHGPUPoller:
                 "progress_files": pfiles,
                 "log_lines": llines,
             }
-        return res, fresh_rsi
+
+        blm_prog_rows: List[Dict[str, Any]] = []
+        for ln in blm_prog_part.splitlines():
+            ln_s = ln.strip()
+            if ln_s.startswith("{"):
+                try:
+                    obj = json.loads(ln_s)
+                    if isinstance(obj, dict):
+                        blm_prog_rows.append(obj)
+                except Exception:
+                    pass
+        blm_eval_obj: Optional[Dict[str, Any]] = None
+        if blm_eval_part.strip():
+            try:
+                parsed_ev = json.loads(blm_eval_part.strip())
+                if isinstance(parsed_ev, dict):
+                    blm_eval_obj = parsed_ev
+            except Exception:
+                pass
+        blm_log_lines = [ln.rstrip("\r\n") for ln in blm_log_part.splitlines() if ln.strip()]
+        fresh_babylm: Optional[Dict[str, Any]] = None
+        if blm_prog_rows or blm_eval_obj is not None or blm_log_lines:
+            fresh_babylm = {
+                "session": res["label"],
+                "updated_utc": now,
+                "progress_rows": blm_prog_rows,
+                "eval_summary": blm_eval_obj,
+                "log_lines": blm_log_lines,
+            }
+            if blm_log_lines:
+                res["log_tail"] = "\n".join(blm_log_lines[-80:])[-10000:]
+                for ln in reversed(blm_log_lines):
+                    s_ln = ln.strip()
+                    if any(tok in s_ln.lower() for tok in ("step", "epoch", "words", "loss", "ppl", "blimp", "eval", "done")):
+                        res["latest_step_line"] = s_ln[:200]
+                        break
+        fresh_babylm_v2: Optional[Dict[str, Any]] = None
+        if blm_v2_part.strip():
+            for ln in reversed(blm_v2_part.splitlines()):
+                ln_s = ln.strip()
+                if ln_s.startswith("{"):
+                    try:
+                        parsed_v2 = json.loads(ln_s)
+                        if isinstance(parsed_v2, dict):
+                            fresh_babylm_v2 = {
+                                "session": res["label"],
+                                "updated_utc": now,
+                                "now_epoch": parsed_v2.get("now_epoch"),
+                                "runs": parsed_v2.get("runs") if isinstance(parsed_v2.get("runs"), dict) else {},
+                                "eval_results": parsed_v2.get("eval_results") if isinstance(parsed_v2.get("eval_results"), dict) else {},
+                                "run1_raw_eval": parsed_v2.get("run1_raw_eval"),
+                                "run1_train_summary": parsed_v2.get("run1_train_summary"),
+                                "run1_run_config": parsed_v2.get("run1_run_config"),
+                            }
+                            break
+                    except Exception:
+                        pass
+        return res, fresh_rsi, fresh_babylm, fresh_babylm_v2
 
     def _loop(self) -> None:
         while not self._stop.is_set():
             try:
-                snap, fresh_rsi = self._poll_once()
+                snap, fresh_rsi, fresh_babylm, fresh_babylm_v2 = self._poll_once()
                 with self._lock:
                     if snap.get("available") and snap.get("gpus"):
                         agg = snap.get("aggregate") or {}
@@ -1037,10 +1617,1566 @@ class RemoteSSHGPUPoller:
                     self._state = snap
                     if fresh_rsi is not None:
                         self._remote_rsi = fresh_rsi
+                    if fresh_babylm is not None:
+                        self._remote_babylm = fresh_babylm
+                    if fresh_babylm_v2 is not None:
+                        self._remote_babylm_v2 = fresh_babylm_v2
             except Exception as e:
                 with self._lock:
                     self._state["error"] = str(e)[:160]
             self._stop.wait(self.interval_s)
+
+
+# ---------------------------------------------------------------------------
+# BabyLM Challenge 2026 (Strict-Small) Live Training & Eval Scanner (4s TTL)
+# ---------------------------------------------------------------------------
+class BabyLMScanner:
+    """Aggregates live BabyLM 2026 Strict-Small Wave 1 (v2) + Run #1 baseline from local + remote SSH."""
+
+    LEADERBOARD_REFS: List[Dict[str, Any]] = [
+        {"rank": 1, "name": "LX-Bind-RGVG-58M", "tag": "23% synthetic", "nlp_avg": 54.99, "zs_6task_avg": 52.78, "blimp": 73.36, "blimp_supp": 64.49, "ewok": 52.92, "entity_tracking": 28.22, "comps": 56.22, "global_piqa": 41.49, "glue": 68.21, "reading": 2.60},
+        {"rank": 2, "name": "Strict-Small Dense 58M", "tag": "#1 pure corpus", "nlp_avg": 53.68, "zs_6task_avg": 51.18, "blimp": 71.83, "blimp_supp": 65.10, "ewok": 52.15, "entity_tracking": 23.99, "comps": 53.94, "global_piqa": 40.09, "glue": 68.63, "reading": 0.00},
+        {"rank": 3, "name": "BabySteps (10M-mixed)", "tag": "pure official", "nlp_avg": 53.59, "zs_6task_avg": 50.78, "blimp": 71.60, "blimp_supp": 63.93, "ewok": 51.94, "entity_tracking": 27.95, "comps": 53.13, "global_piqa": 36.15, "glue": 70.44, "reading": 7.67},
+        {"rank": 13, "name": "RecGPT-10M (34M)", "tag": "#1 recurrent", "nlp_avg": 52.40, "zs_6task_avg": 50.03, "blimp": 73.11, "blimp_supp": 61.73, "ewok": 52.62, "entity_tracking": 16.59, "comps": 55.43, "global_piqa": 40.68, "glue": 66.64, "reading": 6.92},
+        {"rank": 63, "name": "Official GPT-2 Baseline", "tag": "98M baseline", "nlp_avg": 48.99, "zs_6task_avg": 46.52, "blimp": 65.23, "blimp_supp": 57.25, "ewok": 50.63, "entity_tracking": 19.10, "comps": 51.81, "global_piqa": 35.09, "glue": 63.80, "reading": 5.63},
+        {"rank": 83, "name": "statehead-10m", "tag": "#1 linear RNN", "nlp_avg": 46.97, "zs_6task_avg": 46.55, "blimp": 68.20, "blimp_supp": 55.30, "ewok": 50.60, "entity_tracking": 18.80, "comps": 50.80, "global_piqa": 35.60, "glue": 49.40, "reading": None},
+    ]
+
+    WAVE1_RUN_META: Dict[str, Tuple[int, str, str]] = {
+        "w5_A_clean_k1": (-59, "w5_A · v2.5.1 Clean K=1", "w5_A Clean K=1"),
+        "w5_B_clean_k2": (-58, "w5_B · v2.5.1 Clean K=2", "w5_B Clean K=2"),
+        "w4_A_knockout": (-49, "w4_A · v2.5 Knockout", "w4_A Knockout"),
+        "w4_B_circuit_mtp": (-48, "w4_B · v2.5 Circuit+MTP", "w4_B Circuit+MTP"),
+        "w3_A_rope_L10_d576": (-39, "w3_A · v2.5 RoPE L10 d576", "w3_A RoPE L10"),
+        "w3_B_rope_L12_d512_a6d2": (-38, "w3_B · v2.5 RoPE L12 6A:2D", "w3_B RoPE L12"),
+        "w2_A_v25_54m_L12_d512_k2": (-29, "w2_A · v2.5 54M L12 K=2", "w2_A L12 K=2"),
+        "w2_B_v25_59m_L10_d576": (-28, "w2_B · v2.5 59M L10 d576", "w2_B L10 d576"),
+        "w2_C_v25_54m_L12_d512_a6d2": (-27, "w2_C · v2.5 54M L12 6A:2D", "w2_C L12 6A:2D"),
+        "w1_A_58m_dh128_base": (1, "w1_A · 58M dh128 Base", "w1_A Base"),
+        "w1_B_58m_dh64_iso": (2, "w1_B · 58M dh64 Iso", "w1_B dh64"),
+        "w1_C_58m_dh128_seq1024": (3, "w1_C · 58M seq1024", "w1_C seq1024"),
+        "w1_D_58m_dh128_k2": (4, "w1_D · 58M K=2", "w1_D K=2"),
+        "w1_E_58m_dh128_curr_reg": (5, "w1_E · 58M Curr+Reg", "w1_E Curr+Reg"),
+        "w1_F_67m_dh128_scale": (6, "w1_F · 67M Scale", "w1_F 67M"),
+    }
+    BASELINE_RUN_ID = "hdv23_52m_muon"
+    DEPTH_KEYS = ("1", "2", "3", "4", "6", "8", "10", "12", "16")
+    GLUE_ORDER = ("rte", "wsc", "mrpc", "boolq", "multirc", "qqp", "mnli")
+    ZS_KEYS = ("blimp", "blimp_supp", "ewok", "entity_tracking", "comps", "global_piqa")
+    ALL_TASK_KEYS = ("blimp", "blimp_supp", "ewok", "entity_tracking", "comps", "global_piqa", "glue")
+
+    def __init__(self, remote_poller: Optional[RemoteSSHGPUPoller] = None, ttl_s: float = 4.0) -> None:
+        self.remote_poller = remote_poller
+        self.ttl_s = ttl_s
+        self._lock = threading.Lock()
+        self._last_ts = 0.0
+        self._bundle: Dict[str, Any] = {}
+
+    def get(self, run_id: Optional[str] = None) -> Dict[str, Any]:
+        now = time.time()
+        bundle: Optional[Dict[str, Any]] = None
+        with self._lock:
+            if self._bundle and (now - self._last_ts) < self.ttl_s:
+                bundle = self._bundle
+        if bundle is None:
+            bundle = self._build_bundle()
+            with self._lock:
+                self._bundle = bundle
+                self._last_ts = time.time()
+        return self._select_view(bundle, run_id=run_id)
+
+    @staticmethod
+    def _f(v: Any) -> Optional[float]:
+        if v is None or isinstance(v, bool):
+            return None
+        try:
+            x = float(v)
+            return x if math.isfinite(x) else None
+        except Exception:
+            return None
+
+    @staticmethod
+    def _i(v: Any) -> Optional[int]:
+        if v is None or isinstance(v, bool):
+            return None
+        try:
+            return int(round(float(v)))
+        except Exception:
+            return None
+
+    @staticmethod
+    def _pct100(v: Any) -> Optional[float]:
+        if v is None or isinstance(v, bool):
+            return None
+        try:
+            x = float(v)
+            if not math.isfinite(x):
+                return None
+            return round(x * 100.0, 2) if 0.0 <= x <= 1.05 else round(x, 2)
+        except Exception:
+            return None
+
+    @classmethod
+    def _project_rank(cls, nlp_avg: Optional[float]) -> Optional[int]:
+        if nlp_avg is None:
+            return None
+        anchors = [
+            (54.99, 1),
+            (53.68, 2),
+            (53.59, 3),
+            (52.40, 13),
+            (48.99, 63),
+            (46.97, 83),
+            (34.0, 138),
+        ]
+        if nlp_avg >= anchors[0][0]:
+            return 1
+        for (s_hi, r_hi), (s_lo, r_lo) in zip(anchors[:-1], anchors[1:]):
+            if nlp_avg >= s_lo:
+                frac = (s_hi - nlp_avg) / max(s_hi - s_lo, 1e-6)
+                return max(1, min(138, int(round(r_hi + frac * (r_lo - r_hi)))))
+        return 138
+
+    @staticmethod
+    def _read_json(path: Path) -> Optional[Dict[str, Any]]:
+        try:
+            if path.is_file():
+                obj = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+                return obj if isinstance(obj, dict) else None
+        except Exception:
+            pass
+        return None
+
+    @staticmethod
+    def _read_jsonl(path: Path) -> List[Dict[str, Any]]:
+        rows: List[Dict[str, Any]] = []
+        try:
+            for ln in path.read_text(encoding="utf-8", errors="replace").splitlines():
+                ln_s = ln.strip()
+                if ln_s.startswith("{"):
+                    try:
+                        obj = json.loads(ln_s)
+                        if isinstance(obj, dict):
+                            rows.append(obj)
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+        return rows
+
+    @staticmethod
+    def _decimate_rows(rows: List[Dict[str, Any]], max_pts: int = 320) -> List[Dict[str, Any]]:
+        if len(rows) <= max_pts:
+            return rows
+        keep = {0, len(rows) - 1}
+        for i, r in enumerate(rows):
+            if r.get("dev_ppl_by_T") or r.get("dev_word_ppl_by_T") or r.get("dev_bpb_by_T"):
+                keep.add(i)
+        rem_slots = max(2, max_pts - len(keep))
+        stride = max(1.0, float(len(rows) - 1) / float(rem_slots))
+        idx = 0.0
+        while int(round(idx)) < len(rows):
+            keep.add(int(round(idx)))
+            idx += stride
+        return [rows[i] for i in sorted(keep)]
+
+    @classmethod
+    def _parse_raw_eval_dir(cls, raw_dir: Path) -> Optional[Dict[str, Any]]:
+        if not raw_dir.is_dir():
+            return None
+        main_dirs: List[Path] = []
+        if (raw_dir / "main").is_dir():
+            main_dirs.append(raw_dir / "main")
+        else:
+            for sub in sorted(raw_dir.iterdir()):
+                if sub.is_dir() and (sub / "main").is_dir():
+                    main_dirs.append(sub / "main")
+        if not main_dirs:
+            return None
+        root = max(main_dirs, key=lambda d: d.stat().st_mtime)
+        zs = root / "zero_shot" / "causal"
+        ft = root / "finetune"
+
+        def _parse_avg(p: Path) -> Optional[float]:
+            try:
+                if not p.is_file():
+                    return None
+                lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
+                for i, ln in enumerate(lines):
+                    if ln.strip().startswith("### AVERAGE") and i + 1 < len(lines):
+                        return round(float(lines[i + 1].strip()), 2)
+            except Exception:
+                pass
+            return None
+
+        def _parse_ft(p: Path, metric: str) -> Optional[float]:
+            try:
+                if not p.is_file():
+                    return None
+                for ln in p.read_text(encoding="utf-8", errors="replace").splitlines():
+                    k, _, v = ln.partition(":")
+                    if k.strip() == metric:
+                        val = float(v.strip())
+                        return round(val * 100.0 if val <= 1.05 else val, 2)
+            except Exception:
+                pass
+            return None
+
+        def _parse_reading(p: Path) -> Tuple[Optional[float], Optional[float], Optional[float]]:
+            try:
+                if not p.is_file():
+                    return None, None, None
+                rt = spr = None
+                for ln in p.read_text(encoding="utf-8", errors="replace").splitlines():
+                    m = re.search(r"(-?\d+(?:\.\d+)?)", ln)
+                    if not m:
+                        continue
+                    low = ln.lower()
+                    if "eye tracking" in low:
+                        rt = round(float(m.group(1)), 2)
+                    elif "self-paced reading" in low:
+                        spr = round(float(m.group(1)), 2)
+                avg = round((rt + spr) / 2.0, 2) if (rt is not None and spr is not None) else None
+                return avg, rt, spr
+            except Exception:
+                return None, None, None
+
+        gp_par = _parse_avg(zs / "global_piqa_parallel" / "global_piqa_parallel" / "best_temperature_report.txt")
+        gp_non = _parse_avg(zs / "global_piqa_nonparallel" / "global_piqa_nonparallel" / "best_temperature_report.txt")
+        gpiqa = round((gp_par + gp_non) / 2.0, 2) if (gp_par is not None and gp_non is not None) else None
+        tasks: Dict[str, Optional[float]] = {
+            "blimp": _parse_avg(zs / "blimp" / "blimp_filtered" / "best_temperature_report.txt"),
+            "blimp_supp": _parse_avg(zs / "blimp" / "supplement_filtered" / "best_temperature_report.txt"),
+            "ewok": _parse_avg(zs / "ewok" / "ewok_filtered" / "best_temperature_report.txt"),
+            "entity_tracking": _parse_avg(zs / "entity_tracking" / "entity_tracking" / "best_temperature_report.txt"),
+            "comps": _parse_avg(zs / "comps" / "comps" / "best_temperature_report.txt"),
+            "global_piqa": gpiqa,
+        }
+        gm = {"boolq": "accuracy", "mnli": "accuracy", "mrpc": "f1", "multirc": "accuracy", "qqp": "f1", "rte": "accuracy", "wsc": "accuracy"}
+        glue_sub = {t: _parse_ft(ft / t / "results.txt", m) for t, m in gm.items()}
+        gvals = [v for v in glue_sub.values() if v is not None]
+        tasks["glue"] = round(sum(gvals) / 7.0, 2) if len(gvals) == 7 else None
+        r_avg, r_rt, r_spr = _parse_reading(zs / "reading" / "report.txt")
+        if all(v is None for v in tasks.values()) and not gvals and r_avg is None:
+            return None
+        return {
+            "tasks": tasks,
+            "glue_subtasks": glue_sub,
+            "global_piqa_subtasks": {"parallel": gp_par, "nonparallel": gp_non},
+            "reading": {"average": r_avg, "eye_tracking": r_rt, "spr": r_spr},
+        }
+
+    def _clean_t_map(self, raw_map: Any, digits: int = 3) -> Dict[str, float]:
+        out: Dict[str, float] = {}
+        if isinstance(raw_map, dict):
+            for k, v in raw_map.items():
+                fv = self._f(v)
+                if fv is not None:
+                    tk = re.sub(r"^[Tt]=?", "", str(k).strip())
+                    if tk:
+                        out[tk] = round(fv, digits)
+        return out
+
+    def _normalize_progress_row(self, r: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        step = self._i(r.get("step") if r.get("step") is not None else r.get("global_step"))
+        words = self._i(
+            r.get("words_exposed")
+            if r.get("words_exposed") is not None
+            else (r.get("words_seen") if r.get("words_seen") is not None else r.get("total_words"))
+        )
+        loss = self._f(r.get("train_loss") if r.get("train_loss") is not None else r.get("loss"))
+        epoch = self._f(r.get("epoch"))
+        max_words = self._i(r.get("max_words")) or 100_000_000
+        if words is None and epoch is not None:
+            words = int(round(epoch * 10_000_000))
+        if epoch is None and words is not None:
+            epoch = round(words / 10_000_000.0, 3)
+
+        ppl_by_t = self._clean_t_map(r.get("dev_ppl_by_T") or r.get("val_ppl_by_T") or r.get("ppl_by_T"), 3)
+        word_ppl_by_t = self._clean_t_map(r.get("dev_word_ppl_by_T") or r.get("val_word_ppl_by_T"), 3)
+        bpb_by_t = self._clean_t_map(r.get("dev_bpb_by_T") or r.get("val_bpb_by_T"), 4)
+        for t_key in self.DEPTH_KEYS:
+            for alias in (f"dev_ppl_T{t_key}", f"val_ppl_T{t_key}", f"ppl_T{t_key}"):
+                fv = self._f(r.get(alias))
+                if fv is not None:
+                    ppl_by_t[t_key] = round(fv, 3)
+
+        best_ppl = self._f(r.get("best_dev_ppl") if r.get("best_dev_ppl") is not None else r.get("dev_ppl"))
+        best_word_ppl = self._f(r.get("best_dev_word_ppl"))
+        best_bpb = self._f(r.get("best_dev_bpb") if r.get("best_dev_bpb") is not None else r.get("best_bpb"))
+        best_t = self._i(r.get("best_T"))
+
+        if word_ppl_by_t:
+            bt_wk, bt_wv = min(word_ppl_by_t.items(), key=lambda kv: kv[1])
+            if best_word_ppl is None or bt_wv < best_word_ppl:
+                best_word_ppl = bt_wv
+            if best_t is None and bt_wk.isdigit():
+                best_t = int(bt_wk)
+        if ppl_by_t:
+            bt_k, bt_v = min(ppl_by_t.items(), key=lambda kv: kv[1])
+            if best_ppl is None or bt_v < best_ppl:
+                best_ppl = bt_v
+            if best_t is None and bt_k.isdigit():
+                best_t = int(bt_k)
+        if bpb_by_t:
+            bpb_min = min(bpb_by_t.values())
+            if best_bpb is None or bpb_min < best_bpb:
+                best_bpb = bpb_min
+
+        if step is None and words is None and loss is None and not ppl_by_t and not word_ppl_by_t:
+            return None
+        return {
+            "timestamp_utc": str(r.get("timestamp_utc") or ""),
+            "step": step or 0,
+            "max_steps": self._i(r.get("max_steps") or r.get("total_steps")),
+            "words_exposed": words or 0,
+            "max_words": max_words,
+            "epoch": round(epoch, 3) if epoch is not None else 0.0,
+            "train_loss": round(loss, 4) if loss is not None else None,
+            "ce_loss": self._f(r.get("ce_loss")),
+            "z_loss": self._f(r.get("z_loss")),
+            "dev_ppl_by_T": ppl_by_t,
+            "dev_word_ppl_by_T": word_ppl_by_t,
+            "dev_bpb_by_T": bpb_by_t,
+            "best_dev_ppl": round(best_ppl, 3) if best_ppl is not None else None,
+            "best_dev_word_ppl": round(best_word_ppl, 3) if best_word_ppl is not None else None,
+            "best_bpb": round(best_bpb, 4) if best_bpb is not None else None,
+            "best_T": best_t,
+            "tok_per_sec": self._f(
+                r.get("tokens_per_sec")
+                if r.get("tokens_per_sec") is not None
+                else (r.get("tok_per_sec") if r.get("tok_per_sec") is not None else r.get("tok_s"))
+            ),
+            "eta_sec": self._f(
+                r.get("eta_sec")
+                if r.get("eta_sec") is not None
+                else (self._f(r.get("eta_min")) * 60.0 if self._f(r.get("eta_min")) is not None else None)
+            ),
+            "params_m": self._f(r.get("params_m")),
+            "non_embed_m": self._f(r.get("non_embed_m")),
+            "optimizer": r.get("optimizer"),
+            "vocab_size": self._i(r.get("vocab_size")),
+            "model_name": r.get("model_name"),
+            "status": r.get("status"),
+        }
+
+    def _parse_log_fallback(self, log_lines: List[str]) -> List[Dict[str, Any]]:
+        parsed: List[Dict[str, Any]] = []
+        for ln in log_lines:
+            m_st = re.search(r"step[=:\s]+(\d+)(?:\s*/\s*(\d+))?", ln, re.I)
+            m_lo = re.search(r"(?:train_loss|loss|ce)[=:\s]+([0-9]+(?:\.[0-9]+)?)", ln, re.I)
+            if not (m_st and m_lo):
+                continue
+            row: Dict[str, Any] = {"step": int(m_st.group(1)), "train_loss": float(m_lo.group(1))}
+            if m_st.group(2):
+                row["max_steps"] = int(m_st.group(2))
+            m_w = re.search(r"words(?:_exposed|_seen)?[=:\s]+([\d,_]+(?:\.\d+)?)\s*([MmKk])?", ln, re.I)
+            if m_w:
+                val = float(m_w.group(1).replace(",", "").replace("_", ""))
+                unit = (m_w.group(2) or "").lower()
+                row["words_exposed"] = int(val * (1_000_000 if unit == "m" else (1_000 if unit == "k" else 1)))
+            m_ep = re.search(r"ep(?:och)?[=:\s]+([0-9]+(?:\.[0-9]+)?)", ln, re.I)
+            if m_ep:
+                row["epoch"] = float(m_ep.group(1))
+            m_ts = re.search(r"([0-9]+(?:\.[0-9]+)?)\s*([kK])?\s*tok/s", ln, re.I)
+            if m_ts:
+                row["tokens_per_sec"] = float(m_ts.group(1)) * (1000.0 if m_ts.group(2) else 1.0)
+            ppls = {}
+            for tm in re.finditer(r"T=(\d+)[:=\s]+(?:ppl[=:\s]+)?([0-9]+(?:\.[0-9]+)?)", ln):
+                ppls[tm.group(1)] = float(tm.group(2))
+            if ppls:
+                row["dev_ppl_by_T"] = ppls
+            nr = self._normalize_progress_row(row)
+            if nr:
+                parsed.append(nr)
+        return parsed
+
+    @classmethod
+    def _run_labels(cls, run_id: str, is_baseline: bool = False) -> Tuple[int, str, str]:
+        if is_baseline or run_id == cls.BASELINE_RUN_ID:
+            return (100, "Run #1 · 52.6M v2.3", "Run #1")
+        if run_id in cls.WAVE1_RUN_META:
+            return cls.WAVE1_RUN_META[run_id]
+        short = run_id
+        m = re.match(r"^w(\d+)_([A-Za-z0-9]+)_(.+)$", run_id)
+        if m:
+            wnum = int(m.group(1))
+            tag = m.group(2)
+            short = f"w{wnum}_{tag} {m.group(3)[:10]}"
+            if wnum >= 2:
+                letter_off = min(9, max(0, ord(tag[0].upper()) - ord("A"))) if tag and tag[0].isalpha() else 9
+                order = -(wnum * 10) - (9 - letter_off)
+            else:
+                order = 20
+            return (order, run_id.replace("_", " "), short)
+        if len(short) > 18:
+            short = short[:18]
+        return (50, run_id.replace("_", " "), short)
+
+    @staticmethod
+    def _synth_progress_log(rows: List[Dict[str, Any]], run_id: str) -> str:
+        lines: List[str] = []
+        for r in rows[-45:]:
+            ts = f"[{r['timestamp_utc']}] " if r.get("timestamp_utc") else ""
+            st_s = f"{r['step']:5d}/{r['max_steps']}" if r.get("max_steps") else f"{r['step']:5d}"
+            w_m = r["words_exposed"] / 1e6
+            mw_m = r["max_words"] / 1e6
+            loss_s = f"loss {r['train_loss']:.4f}" if r.get("train_loss") is not None else "loss —"
+            tps_s = f"{r['tok_per_sec'] / 1000.0:5.1f}k tok/s" if r.get("tok_per_sec") is not None else "— tok/s"
+            eta_s = f"eta {r['eta_sec'] / 60.0:.1f}m" if r.get("eta_sec") is not None else "eta —"
+            dev_bits = []
+            if r.get("dev_word_ppl_by_T"):
+                dev_bits.append("wPPL=" + ",".join(f"T{k}:{v:.1f}" for k, v in sorted(r["dev_word_ppl_by_T"].items(), key=lambda kv: int(kv[0]) if kv[0].isdigit() else 99)))
+            elif r.get("dev_ppl_by_T"):
+                dev_bits.append("PPL=" + ",".join(f"T{k}:{v:.2f}" for k, v in sorted(r["dev_ppl_by_T"].items(), key=lambda kv: int(kv[0]) if kv[0].isdigit() else 99)))
+            if r.get("best_bpb") is not None:
+                dev_bits.append(f"bpb={r['best_bpb']:.3f}")
+            dev_sfx = (" | " + " ".join(dev_bits)) if dev_bits else ""
+            lines.append(f"{ts}step {st_s} | ep {r['epoch']:5.2f} | words {w_m:6.2f}M/{mw_m:.0f}M | {loss_s} | {tps_s} | {eta_s}{dev_sfx}")
+        return "\n".join(lines) if lines else f"(Waiting for {run_id} progress...)"
+
+    def _merge_eval_dicts(
+        self,
+        eval_sources: Sequence[Optional[Dict[str, Any]]],
+        latest_dev_by_t: Dict[str, Optional[float]],
+        latest_word_by_t: Dict[str, Optional[float]],
+        latest_bpb_by_t: Dict[str, Optional[float]],
+        default_best_t: Optional[int],
+    ) -> Dict[str, Any]:
+        tasks: Dict[str, Optional[float]] = {k: None for k in self.ALL_TASK_KEYS}
+        glue_subtasks: Dict[str, Optional[float]] = {k: None for k in self.GLUE_ORDER}
+        gp_subtasks: Dict[str, Optional[float]] = {"parallel": None, "nonparallel": None}
+        active_tasks: List[str] = []
+        active_task_details: Dict[str, Any] = {}
+        finetune_log_tail = ""
+        eval_t: Optional[int] = None
+        nlp_avg_explicit: Optional[float] = None
+        zs_avg_explicit: Optional[float] = None
+        reading_val: Optional[float] = None
+        reading_detail: Dict[str, Optional[float]] = {"average": None, "eye_tracking": None, "spr": None}
+        projected_nlp_map: Dict[str, float] = {}
+        eval_running_flags: List[bool] = []
+        by_t: Dict[str, Dict[str, Optional[float]]] = {
+            t: {
+                "dev_ppl": latest_dev_by_t.get(t),
+                "dev_word_ppl": latest_word_by_t.get(t),
+                "dev_bpb": latest_bpb_by_t.get(t),
+                "nlp_average": None,
+            }
+            for t in self.DEPTH_KEYS
+        }
+
+        alias_map = {
+            "blimp": ("blimp", "blimp_filtered"),
+            "blimp_supp": ("blimp_supp", "blimp_supplement", "supplement_filtered"),
+            "ewok": ("ewok", "ewok_filtered"),
+            "entity_tracking": ("entity_tracking", "entity_tracking_filtered"),
+            "comps": ("comps",),
+            "global_piqa": ("global_piqa", "globalpiqa"),
+            "glue": ("glue", "superglue", "glue_filtered", "finetuning"),
+        }
+
+        for ev_src in eval_sources:
+            if not isinstance(ev_src, dict):
+                continue
+            if "eval_running" in ev_src and isinstance(ev_src["eval_running"], bool):
+                eval_running_flags.append(ev_src["eval_running"])
+            ev_t_blk = ev_src.get("tasks") if isinstance(ev_src.get("tasks"), dict) else ev_src
+            for tk, aliases in alias_map.items():
+                if tasks[tk] is not None:
+                    continue
+                for al in aliases:
+                    if al in ev_t_blk and ev_t_blk[al] is not None:
+                        val = ev_t_blk[al]
+                        if isinstance(val, dict):
+                            val = val.get("score") or val.get("accuracy") or val.get("average") or val.get("mean")
+                        pv = self._pct100(val)
+                        if pv is not None:
+                            tasks[tk] = pv
+                            break
+            if tasks["glue"] is None and ev_src.get("glue_avg") is not None:
+                tasks["glue"] = self._pct100(ev_src.get("glue_avg"))
+
+            raw_gs = ev_src.get("glue_subtasks")
+            if isinstance(raw_gs, dict):
+                for gk in self.GLUE_ORDER:
+                    if glue_subtasks[gk] is not None:
+                        continue
+                    for al in (gk, gk.upper(), f"{gk}_f1", f"{gk}_acc"):
+                        if al in raw_gs and raw_gs[al] is not None:
+                            gv = raw_gs[al]
+                            if isinstance(gv, dict):
+                                gv = gv.get("score") or gv.get("f1") or gv.get("accuracy") or gv.get("acc")
+                            gp = self._pct100(gv)
+                            if gp is not None:
+                                glue_subtasks[gk] = gp
+                                break
+
+            raw_gp = ev_src.get("global_piqa_subtasks")
+            if isinstance(raw_gp, dict):
+                for pk in ("parallel", "nonparallel"):
+                    if gp_subtasks[pk] is None and raw_gp.get(pk) is not None:
+                        gp_subtasks[pk] = self._pct100(raw_gp.get(pk))
+
+            raw_act = ev_src.get("active_tasks")
+            if isinstance(raw_act, list):
+                for x in raw_act:
+                    sx = str(x).strip().lower()
+                    if sx and sx not in active_tasks:
+                        active_tasks.append(sx)
+            raw_det = ev_src.get("active_task_details")
+            if isinstance(raw_det, dict):
+                for dk, dv in raw_det.items():
+                    if isinstance(dv, dict):
+                        active_task_details.setdefault(str(dk).strip().lower(), dv)
+            if not finetune_log_tail and isinstance(ev_src.get("finetune_log_tail"), str) and ev_src["finetune_log_tail"].strip():
+                finetune_log_tail = ev_src["finetune_log_tail"].strip()[-10000:]
+
+            if nlp_avg_explicit is None:
+                na = ev_src.get("nlp_average") if ev_src.get("nlp_average") is not None else ev_src.get("nlp_avg")
+                nlp_avg_explicit = self._pct100(na)
+            if zs_avg_explicit is None:
+                za = ev_src.get("zeroshot_6_mean") if ev_src.get("zeroshot_6_mean") is not None else ev_src.get("zs_6task_avg")
+                zs_avg_explicit = self._pct100(za)
+
+            raw_rd = ev_src.get("reading")
+            if isinstance(raw_rd, dict):
+                if reading_val is None and raw_rd.get("average") is not None:
+                    reading_val = self._f(raw_rd.get("average"))
+                for rk in ("average", "eye_tracking", "spr"):
+                    if reading_detail[rk] is None and raw_rd.get(rk) is not None:
+                        rv = self._f(raw_rd.get(rk))
+                        if rv is not None:
+                            reading_detail[rk] = round(rv, 2)
+            elif reading_val is None and raw_rd is not None:
+                rv = self._f(raw_rd)
+                if rv is not None:
+                    reading_val = round(rv, 2)
+                    reading_detail["average"] = round(rv, 2)
+
+            if eval_t is None:
+                eval_t = self._i(ev_src.get("eval_T") or ev_src.get("best_T"))
+
+            if not projected_nlp_map and isinstance(ev_src.get("projected_nlp_average"), dict):
+                for pk, pv in ev_src["projected_nlp_average"].items():
+                    fv = self._f(pv)
+                    if fv is not None:
+                        projected_nlp_map[str(pk)] = round(fv, 2)
+
+            raw_bt = ev_src.get("by_T")
+            if isinstance(raw_bt, dict):
+                for tk in self.DEPTH_KEYS:
+                    item = raw_bt.get(tk) or raw_bt.get(f"T{tk}") or raw_bt.get(f"T={tk}")
+                    if isinstance(item, dict):
+                        dp = self._f(item.get("dev_ppl"))
+                        dw = self._f(item.get("dev_word_ppl"))
+                        db = self._f(item.get("dev_bpb"))
+                        na = self._pct100(item.get("nlp_average") or item.get("nlp_avg"))
+                        if dp is not None and by_t[tk]["dev_ppl"] is None:
+                            by_t[tk]["dev_ppl"] = round(dp, 3)
+                        if dw is not None and by_t[tk]["dev_word_ppl"] is None:
+                            by_t[tk]["dev_word_ppl"] = round(dw, 3)
+                        if db is not None and by_t[tk]["dev_bpb"] is None:
+                            by_t[tk]["dev_bpb"] = round(db, 4)
+                        if na is not None and by_t[tk]["nlp_average"] is None:
+                            by_t[tk]["nlp_average"] = na
+
+        if tasks["glue"] is None and all(glue_subtasks[gk] is not None for gk in self.GLUE_ORDER):
+            tasks["glue"] = round(sum(glue_subtasks[gk] for gk in self.GLUE_ORDER) / float(len(self.GLUE_ORDER)), 2)
+
+        zs_vals = [tasks[k] for k in self.ZS_KEYS if tasks[k] is not None]
+        zs_6task_avg = zs_avg_explicit if zs_avg_explicit is not None else (
+            round(sum(zs_vals) / 6.0, 2) if len(zs_vals) == 6 else None
+        )
+        glue_avg = tasks["glue"]
+
+        # Compute live running partial GLUE avg (completed glue_subtasks + active_task_details best_score/last_score)
+        live_glue_vals: List[float] = []
+        for gk in self.GLUE_ORDER:
+            if glue_subtasks[gk] is not None:
+                live_glue_vals.append(float(glue_subtasks[gk]))
+            else:
+                det_g = active_task_details.get(gk)
+                if isinstance(det_g, dict):
+                    sc_raw = det_g.get("best_score") if det_g.get("best_score") is not None else det_g.get("last_score")
+                    sc_p = self._pct100(sc_raw)
+                    if sc_p is not None:
+                        live_glue_vals.append(float(sc_p))
+        live_glue_count = len(live_glue_vals)
+        live_glue_avg = round(sum(live_glue_vals) / float(live_glue_count), 2) if live_glue_count > 0 else None
+
+        nlp_avg = nlp_avg_explicit
+        if nlp_avg is None and all(tasks[k] is not None for k in self.ALL_TASK_KEYS):
+            nlp_avg = round(sum(tasks[k] for k in self.ALL_TASK_KEYS) / 7.0, 2)
+        live_nlp_average: Optional[float] = None
+        if nlp_avg is None and len(zs_vals) == 6 and live_glue_avg is not None:
+            live_nlp_average = round((sum(zs_vals) + live_glue_avg) / 7.0, 2)
+        if reading_val is not None:
+            reading_val = round(reading_val, 2)
+        if eval_t is None:
+            eval_t = default_best_t
+        if eval_t is not None and str(eval_t) in by_t and nlp_avg is not None and by_t[str(eval_t)]["nlp_average"] is None:
+            by_t[str(eval_t)]["nlp_average"] = nlp_avg
+
+        eval_ready = nlp_avg is not None or zs_6task_avg is not None or any(v is not None for v in tasks.values()) or any(v is not None for v in glue_subtasks.values()) or bool(active_tasks)
+        all_7_done = all(tasks[k] is not None for k in self.ALL_TASK_KEYS)
+        return {
+            "ready": eval_ready,
+            "all_7_done": all_7_done,
+            "eval_T": eval_t,
+            "zs_6task_avg": zs_6task_avg,
+            "glue_avg": glue_avg,
+            "live_glue_avg": live_glue_avg,
+            "live_glue_count": live_glue_count,
+            "live_nlp_average": live_nlp_average,
+            "nlp_average": nlp_avg,
+            "reading": reading_val,
+            "reading_detail": reading_detail,
+            "projected_rank": self._project_rank(nlp_avg),
+            "projected_nlp_average": projected_nlp_map,
+            "total_entries": 138,
+            "tasks": tasks,
+            "glue_subtasks": glue_subtasks,
+            "global_piqa_subtasks": gp_subtasks,
+            "active_tasks": active_tasks,
+            "active_task_details": active_task_details,
+            "finetune_log_tail": finetune_log_tail,
+            "by_T": by_t,
+            "eval_running_explicit": eval_running_flags[0] if eval_running_flags else None,
+        }
+
+    def _build_single_run(
+        self,
+        *,
+        run_id: str,
+        is_baseline: bool,
+        local_dir: Optional[Path],
+        remote_run_blk: Optional[Dict[str, Any]],
+        remote_eval_blks: Sequence[Dict[str, Any]],
+        live_status_local: Optional[Dict[str, Any]],
+        remote_host_label: str,
+        remote_now_epoch: Optional[float],
+        remote_max_util: float,
+        legacy_rem_blm: Optional[Dict[str, Any]] = None,
+        legacy_run1_raw: Optional[Dict[str, Any]] = None,
+        legacy_run1_tsum: Optional[Dict[str, Any]] = None,
+        legacy_run1_cfg: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        order_key, label, short_label = self._run_labels(run_id, is_baseline=is_baseline)
+        now_local = time.time()
+
+        # 1. Local disk scan
+        local_rows_raw: List[Dict[str, Any]] = []
+        local_prog_mtime: Optional[float] = None
+        local_cfg: Optional[Dict[str, Any]] = None
+        local_tsum: Optional[Dict[str, Any]] = None
+        local_eval_sources: List[Optional[Dict[str, Any]]] = []
+        local_logs: List[str] = []
+        local_eval_logs: List[str] = []
+        local_log_mtime: Optional[float] = None
+        local_eval_log_mtime: Optional[float] = None
+
+        if local_dir is not None and local_dir.is_dir():
+            pfiles = sorted(
+                list(local_dir.glob("*progress*.jsonl")) + list(local_dir.glob("train/*progress*.jsonl")),
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )
+            if pfiles:
+                local_rows_raw = self._read_jsonl(pfiles[0])
+                local_prog_mtime = pfiles[0].stat().st_mtime
+
+            for cand in (local_dir / "run_config.json", local_dir / "train" / "run_config.json"):
+                if local_cfg is None:
+                    local_cfg = self._read_json(cand)
+            for cand in (local_dir / "train_summary.json", local_dir / "train" / "train_summary.json"):
+                if local_tsum is None:
+                    local_tsum = self._read_json(cand)
+
+            # Eval summaries in priority order: full > fast > generic summary > raw
+            ev_cands = [
+                local_dir / "eval" / "full_eval_summary.json",
+                local_dir / "full_eval_summary.json",
+                local_dir / "eval" / "fast_zeroshot_summary.json",
+                local_dir / "fast_zeroshot_summary.json",
+            ]
+            for pat in ("eval/*eval*summary*.json", "*eval*summary*.json", "eval/results.json", "results.json"):
+                for fp in sorted(local_dir.glob(pat), key=lambda p: p.stat().st_mtime, reverse=True):
+                    if fp not in ev_cands:
+                        ev_cands.append(fp)
+            for fp in ev_cands:
+                obj = self._read_json(fp)
+                if obj:
+                    local_eval_sources.append(obj)
+            for rdir in (local_dir / "eval" / "raw", local_dir / "raw"):
+                parsed_r = self._parse_raw_eval_dir(rdir)
+                if parsed_r:
+                    local_eval_sources.append(parsed_r)
+
+            # Read live_eval_progress.json (synced every ~10s during GLUE / eval) when fresh or actively evaluating
+            live_ev_path = local_dir / "eval" / "live_eval_progress.json"
+            if live_ev_path.is_file():
+                try:
+                    ev_age_s = max(0.0, now_local - live_ev_path.stat().st_mtime)
+                    lstat_eval_fresh = isinstance(live_status_local, dict) and (
+                        bool(live_status_local.get("is_active"))
+                        or str(live_status_local.get("state") or "").lower() in ("evaluating", "eval")
+                    )
+                    if ev_age_s <= 180.0 or lstat_eval_fresh:
+                        lev_obj = self._read_json(live_ev_path)
+                        if isinstance(lev_obj, dict) and (lev_obj.get("active_tasks") or lev_obj.get("active_task_details")):
+                            local_eval_sources.append(
+                                {
+                                    "active_tasks": lev_obj.get("active_tasks") or [],
+                                    "active_task_details": lev_obj.get("active_task_details") or {},
+                                }
+                            )
+                            if lev_obj.get("active_tasks"):
+                                local_eval_log_mtime = max(local_eval_log_mtime or 0.0, live_ev_path.stat().st_mtime)
+                except Exception:
+                    pass
+
+            tlog_files = sorted(
+                list(local_dir.glob("*.log")) + list(local_dir.glob("train/*.log")),
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )
+            tlog_files = [p for p in tlog_files if "eval" not in p.name.lower()]
+            if tlog_files:
+                try:
+                    local_log_mtime = tlog_files[0].stat().st_mtime
+                    local_logs = tlog_files[0].read_text(encoding="utf-8", errors="replace").splitlines()[-100:]
+                except Exception:
+                    pass
+
+            elog_files = sorted(
+                list(local_dir.glob("eval/logs/*.log"))
+                + list(local_dir.glob("eval/*.log"))
+                + [p for p in local_dir.glob("*.log") if "eval" in p.name.lower()],
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )
+            if elog_files:
+                try:
+                    local_eval_log_mtime = elog_files[0].stat().st_mtime
+                    local_eval_logs = elog_files[0].read_text(encoding="utf-8", errors="replace").splitlines()[-100:]
+                except Exception:
+                    pass
+
+        # 2. Remote data extraction
+        rem_rows_raw: List[Dict[str, Any]] = []
+        rem_prog_mtime: Optional[float] = None
+        rem_cfg: Optional[Dict[str, Any]] = None
+        rem_tsum: Optional[Dict[str, Any]] = None
+        rem_lstat: Optional[Dict[str, Any]] = None
+        rem_eval_sources: List[Optional[Dict[str, Any]]] = []
+        rem_logs: List[str] = []
+        rem_eval_logs: List[str] = []
+        rem_log_mtime: Optional[float] = None
+        rem_eval_log_mtime: Optional[float] = None
+        rem_active_tasks: List[str] = []
+        rem_active_details: Dict[str, Any] = {}
+
+        if is_baseline:
+            if isinstance(legacy_rem_blm, dict):
+                rem_rows_raw = list(legacy_rem_blm.get("progress_rows") or [])
+                if isinstance(legacy_rem_blm.get("eval_summary"), dict):
+                    rem_eval_sources.append(legacy_rem_blm["eval_summary"])
+                rem_logs = list(legacy_rem_blm.get("log_lines") or [])
+            if isinstance(legacy_run1_raw, dict):
+                rem_eval_sources.append(legacy_run1_raw)
+            if isinstance(legacy_run1_tsum, dict):
+                rem_tsum = legacy_run1_tsum
+            if isinstance(legacy_run1_cfg, dict):
+                rem_cfg = legacy_run1_cfg
+        elif isinstance(remote_run_blk, dict):
+            rem_rows_raw = list(remote_run_blk.get("progress_rows") or [])
+            rem_prog_mtime = self._f(remote_run_blk.get("progress_mtime"))
+            rem_cfg = remote_run_blk.get("run_config") if isinstance(remote_run_blk.get("run_config"), dict) else None
+            rem_tsum = remote_run_blk.get("train_summary") if isinstance(remote_run_blk.get("train_summary"), dict) else None
+            rem_lstat = remote_run_blk.get("live_status") if isinstance(remote_run_blk.get("live_status"), dict) else None
+            for k in ("eval_full", "eval_fast", "eval_raw"):
+                if isinstance(remote_run_blk.get(k), dict):
+                    rem_eval_sources.append(remote_run_blk[k])
+            rem_logs = list(remote_run_blk.get("log_lines") or [])
+            rem_log_mtime = self._f(remote_run_blk.get("log_mtime"))
+
+        for eb in remote_eval_blks:
+            if not isinstance(eb, dict):
+                continue
+            for k in ("eval_full", "eval_fast", "eval_raw"):
+                if isinstance(eb.get(k), dict):
+                    rem_eval_sources.append(eb[k])
+            if eb.get("log_lines"):
+                emt = self._f(eb.get("log_mtime"))
+                if rem_eval_log_mtime is None or (emt is not None and emt >= rem_eval_log_mtime):
+                    rem_eval_logs = list(eb["log_lines"])
+                    rem_eval_log_mtime = emt
+            for t in (eb.get("active_tasks") or []):
+                st = str(t).strip().lower()
+                if st and st not in rem_active_tasks:
+                    rem_active_tasks.append(st)
+            if isinstance(eb.get("active_task_details"), dict):
+                rem_active_details.update(eb["active_task_details"])
+
+        # 3. Normalize & merge progress rows
+        local_norm = [x for x in (self._normalize_progress_row(r) for r in local_rows_raw) if x is not None]
+        rem_norm = [x for x in (self._normalize_progress_row(r) for r in rem_rows_raw) if x is not None]
+        if not local_norm and local_logs:
+            local_norm = self._parse_log_fallback(local_logs)
+        if not rem_norm and rem_logs:
+            rem_norm = self._parse_log_fallback(rem_logs)
+
+        def _series_score(rows: List[Dict[str, Any]]) -> Tuple[int, int, int]:
+            if not rows:
+                return (-1, -1, -1)
+            return (max(r["words_exposed"] for r in rows), max(r["step"] for r in rows), len(rows))
+
+        has_local_any = bool(local_norm or local_tsum or local_eval_sources or live_status_local or local_cfg)
+        has_rem_any = bool(rem_norm or rem_tsum or rem_eval_sources or rem_cfg or remote_run_blk or remote_eval_blks)
+
+        use_remote_prog = bool(rem_norm) and _series_score(rem_norm) >= _series_score(local_norm)
+        by_step: Dict[int, Dict[str, Any]] = {}
+        first_src, second_src = (local_norm, rem_norm) if use_remote_prog else (rem_norm, local_norm)
+        for r in first_src:
+            by_step[r["step"]] = r
+        for r in second_src:
+            by_step[r["step"]] = r
+        ordered_all = [by_step[k] for k in sorted(by_step.keys())]
+        ordered = self._decimate_rows(ordered_all, max_pts=320)
+
+        source = "none"
+        if has_rem_any and has_local_any:
+            source = "remote_ssh" if use_remote_prog else "local"
+        elif has_rem_any:
+            source = "remote_ssh"
+        elif has_local_any:
+            source = "local"
+
+        cfg = rem_cfg if (use_remote_prog and rem_cfg) else (local_cfg or rem_cfg or {})
+        tsum = rem_tsum if (use_remote_prog and rem_tsum) else (local_tsum or rem_tsum or {})
+
+        # Derive exact dev_tokens_per_word from run_config.json for cross-tokenizer Word PPL (e.g. Run #1 16K BPE)
+        dev_tpw = self._f(cfg.get("dev_tokens_per_word"))
+        if dev_tpw is None:
+            dm_cfg = cfg.get("data_manifest") if isinstance(cfg.get("data_manifest"), dict) else {}
+            dev_dm = dm_cfg.get("dev") if isinstance(dm_cfg.get("dev"), dict) else {}
+            dev_tpw = self._f(dev_dm.get("tokens_per_word"))
+        if dev_tpw is not None and dev_tpw > 0.0:
+            for r in ordered_all:
+                if (not r.get("dev_word_ppl_by_T")) and r.get("dev_ppl_by_T"):
+                    conv = {}
+                    for tk, pv in r["dev_ppl_by_T"].items():
+                        if pv and pv > 0.0:
+                            conv[tk] = round(float(pv) ** float(dev_tpw), 3)
+                    if conv:
+                        r["dev_word_ppl_by_T"] = conv
+                        r["best_dev_word_ppl"] = min(conv.values())
+
+        # Build compact overlay comparison curve (ALL true dev-eval rows + ~40 downsampled train_loss rows)
+        eval_idxs = [i for i, r in enumerate(ordered_all) if r.get("dev_word_ppl_by_T") or r.get("dev_ppl_by_T")]
+        keep_cmp = set(eval_idxs)
+        non_eval_idxs = [i for i, r in enumerate(ordered_all) if (i not in keep_cmp) and (r.get("train_loss") is not None)]
+        if non_eval_idxs:
+            keep_cmp.add(non_eval_idxs[0])
+            keep_cmp.add(non_eval_idxs[-1])
+            n_target_tr = 38
+            if len(non_eval_idxs) <= n_target_tr:
+                keep_cmp.update(non_eval_idxs)
+            else:
+                stride = float(len(non_eval_idxs) - 1) / float(n_target_tr - 1)
+                for k_i in range(n_target_tr):
+                    keep_cmp.add(non_eval_idxs[min(len(non_eval_idxs) - 1, int(round(k_i * stride)))])
+        cmp_points: List[Dict[str, Any]] = []
+        for idx_c in sorted(keep_cmp):
+            rc = ordered_all[idx_c]
+            w_m = round(float(rc["words_exposed"]) / 1e6, 3)
+            w_map = rc.get("dev_word_ppl_by_T") or {}
+            t_map = rc.get("dev_ppl_by_T") or {}
+            b_map = rc.get("dev_bpb_by_T") or {}
+            step_wppl = round(min(w_map.values()), 3) if w_map else None
+            step_tppl = round(min(t_map.values()), 3) if t_map else None
+            step_bpb = round(min(b_map.values()), 4) if b_map else None
+            cmp_points.append(
+                {
+                    "words_m": w_m,
+                    "epoch": round(float(rc["epoch"]), 3),
+                    "dev_word_ppl": step_wppl,
+                    "dev_tok_ppl": step_tppl,
+                    "dev_bpb": step_bpb,
+                    "train_loss": rc.get("train_loss"),
+                }
+            )
+
+        # 4. Curves + Best Dev metrics across training + train_summary
+        curves: List[Dict[str, Any]] = [
+            {
+                "step": r["step"],
+                "words_exposed": r["words_exposed"],
+                "epoch": r["epoch"],
+                "train_loss": r["train_loss"],
+                "dev_ppl_by_T": r["dev_ppl_by_T"],
+                "dev_word_ppl_by_T": r["dev_word_ppl_by_T"],
+                "dev_bpb_by_T": r["dev_bpb_by_T"],
+                "best_dev_ppl": r["best_dev_ppl"],
+                "best_dev_word_ppl": r["best_dev_word_ppl"],
+                "best_bpb": r["best_bpb"],
+            }
+            for r in ordered
+        ]
+
+        latest = ordered_all[-1] if ordered_all else {}
+        best_dev_ppl: Optional[float] = None
+        best_dev_word_ppl: Optional[float] = None
+        best_bpb: Optional[float] = None
+        best_t: Optional[int] = None
+        latest_dev_by_t: Dict[str, Optional[float]] = {t: None for t in self.DEPTH_KEYS}
+        latest_word_by_t: Dict[str, Optional[float]] = {t: None for t in self.DEPTH_KEYS}
+        latest_bpb_by_t: Dict[str, Optional[float]] = {t: None for t in self.DEPTH_KEYS}
+
+        for r in ordered_all:
+            for tk, pv in (r.get("dev_ppl_by_T") or {}).items():
+                if tk in latest_dev_by_t:
+                    latest_dev_by_t[tk] = pv
+                if best_dev_ppl is None or pv < best_dev_ppl:
+                    best_dev_ppl = pv
+                    if best_dev_word_ppl is None and tk.isdigit():
+                        best_t = int(tk)
+            for tk, wv in (r.get("dev_word_ppl_by_T") or {}).items():
+                if tk in latest_word_by_t:
+                    latest_word_by_t[tk] = wv
+                if best_dev_word_ppl is None or wv < best_dev_word_ppl:
+                    best_dev_word_ppl = wv
+                    if tk.isdigit():
+                        best_t = int(tk)
+            for tk, bv in (r.get("dev_bpb_by_T") or {}).items():
+                if tk in latest_bpb_by_t:
+                    latest_bpb_by_t[tk] = bv
+                if best_bpb is None or bv < best_bpb:
+                    best_bpb = bv
+            if r.get("best_dev_ppl") is not None and (best_dev_ppl is None or r["best_dev_ppl"] < best_dev_ppl):
+                best_dev_ppl = r["best_dev_ppl"]
+            if r.get("best_dev_word_ppl") is not None and (best_dev_word_ppl is None or r["best_dev_word_ppl"] < best_dev_word_ppl):
+                best_dev_word_ppl = r["best_dev_word_ppl"]
+                if r.get("best_T") is not None:
+                    best_t = r["best_T"]
+            if r.get("best_bpb") is not None and (best_bpb is None or r["best_bpb"] < best_bpb):
+                best_bpb = r["best_bpb"]
+            if best_t is None and r.get("best_T") is not None:
+                best_t = r["best_T"]
+
+        if isinstance(tsum, dict) and tsum:
+            for tk, pv in self._clean_t_map(tsum.get("dev_ppl_by_T"), 3).items():
+                if tk in latest_dev_by_t:
+                    latest_dev_by_t[tk] = pv
+            for tk, wv in self._clean_t_map(tsum.get("dev_word_ppl_by_T"), 3).items():
+                if tk in latest_word_by_t:
+                    latest_word_by_t[tk] = wv
+            for tk, bv in self._clean_t_map(tsum.get("dev_bpb_by_T"), 4).items():
+                if tk in latest_bpb_by_t:
+                    latest_bpb_by_t[tk] = bv
+            t_ppl = self._f(tsum.get("best_dev_ppl"))
+            if t_ppl is not None and (best_dev_ppl is None or t_ppl < best_dev_ppl):
+                best_dev_ppl = t_ppl
+            t_wppl = self._f(tsum.get("best_dev_word_ppl"))
+            if t_wppl is not None and (best_dev_word_ppl is None or t_wppl < best_dev_word_ppl):
+                best_dev_word_ppl = t_wppl
+            t_bpb = self._f(tsum.get("best_dev_bpb") if tsum.get("best_dev_bpb") is not None else tsum.get("best_bpb"))
+            if t_bpb is not None and (best_bpb is None or t_bpb < best_bpb):
+                best_bpb = t_bpb
+            if tsum.get("best_T") is not None:
+                best_t = self._i(tsum.get("best_T"))
+
+        # Check for verified best_ckpt_ema_dev_ppl (e.g. Run #1 best_ema_step_3750 -> exact Word PPL via dev_tpw)
+        best_ema_marker: Optional[Dict[str, Any]] = None
+        ema_tok_ppl = self._f(tsum.get("best_ckpt_ema_dev_ppl"))
+        ema_src = str(tsum.get("exported_source") or "")
+        if ema_tok_ppl is not None and dev_tpw is not None and dev_tpw > 0.0:
+            ema_wppl = round(float(ema_tok_ppl) ** float(dev_tpw), 2)
+            if best_dev_word_ppl is None or ema_wppl < best_dev_word_ppl:
+                best_dev_word_ppl = ema_wppl
+            m_ema_st = re.search(r"step_(\d+)", ema_src)
+            if m_ema_st:
+                ema_step = int(m_ema_st.group(1))
+                match_row = next((r for r in ordered_all if r["step"] == ema_step), None)
+                if match_row is not None:
+                    best_ema_marker = {
+                        "words_m": round(float(match_row["words_exposed"]) / 1e6, 2),
+                        "epoch": round(float(match_row["epoch"]), 2),
+                        "dev_word_ppl": ema_wppl,
+                        "dev_tok_ppl": round(float(ema_tok_ppl), 3),
+                        "label": f"{short_label} best EMA {ema_wppl:.1f}",
+                    }
+
+        # 5. Merge Eval sources (prefer remote/newer full eval over fast over raw)
+        ordered_eval_srcs: List[Optional[Dict[str, Any]]] = []
+        if rem_eval_sources and local_eval_sources:
+            ordered_eval_srcs = list(rem_eval_sources) + list(local_eval_sources)
+        else:
+            ordered_eval_srcs = list(local_eval_sources) + list(rem_eval_sources)
+        if rem_active_tasks or rem_active_details:
+            ordered_eval_srcs.append({"active_tasks": rem_active_tasks, "active_task_details": rem_active_details})
+
+        lstat = live_status_local or rem_lstat
+        if isinstance(lstat, dict) and (lstat.get("active_tasks") or lstat.get("active_task_details")):
+            ordered_eval_srcs.append(
+                {
+                    "active_tasks": lstat.get("active_tasks") or [],
+                    "active_task_details": lstat.get("active_task_details") or {},
+                }
+            )
+
+        ev = self._merge_eval_dicts(
+            ordered_eval_srcs,
+            latest_dev_by_t=latest_dev_by_t,
+            latest_word_by_t=latest_word_by_t,
+            latest_bpb_by_t=latest_bpb_by_t,
+            default_best_t=best_t,
+        )
+
+        # 6. Core scalar metrics (progress -> train_summary -> run_config -> live_status overlay)
+        max_words = self._i(latest.get("max_words") or tsum.get("max_words") or (cfg.get("args") or {}).get("max_words")) or 100_000_000
+        words_exposed = int(latest.get("words_exposed") or tsum.get("words_exposed") or 0)
+        step = int(latest.get("step") or tsum.get("step") or 0)
+        max_steps = latest.get("max_steps") or self._i(cfg.get("total_steps_budget")) or (step if tsum.get("status") == "complete" else None)
+        epoch = float(latest.get("epoch") if latest.get("epoch") is not None else (tsum.get("epoch") or 0.0))
+        tok_per_sec = latest.get("tok_per_sec") if latest.get("tok_per_sec") is not None else self._f(tsum.get("avg_tok_per_sec"))
+        eta_sec = latest.get("eta_sec")
+        latest_loss = latest.get("train_loss")
+
+        if isinstance(lstat, dict):
+            ls_words = self._i(lstat.get("words_exposed"))
+            ls_step = self._i(lstat.get("step"))
+            if ls_words is not None and ls_words > words_exposed:
+                words_exposed = ls_words
+                epoch = round(words_exposed / 10_000_000.0, 3)
+            if ls_step is not None and ls_step > step:
+                step = ls_step
+            if max_steps is None and lstat.get("max_steps") is not None:
+                max_steps = self._i(lstat.get("max_steps"))
+            if lstat.get("is_active"):
+                if lstat.get("tok_per_sec") is not None:
+                    tok_per_sec = self._f(lstat.get("tok_per_sec"))
+                if lstat.get("eta_sec") is not None:
+                    eta_sec = self._f(lstat.get("eta_sec"))
+                if lstat.get("latest_train_loss") is not None and latest_loss is None:
+                    latest_loss = self._f(lstat.get("latest_train_loss"))
+            if best_dev_ppl is None and lstat.get("best_dev_ppl") is not None:
+                best_dev_ppl = self._f(lstat.get("best_dev_ppl"))
+            if best_dev_word_ppl is None and lstat.get("best_dev_word_ppl") is not None:
+                best_dev_word_ppl = self._f(lstat.get("best_dev_word_ppl"))
+            if best_bpb is None and lstat.get("best_bpb") is not None:
+                best_bpb = self._f(lstat.get("best_bpb"))
+            if best_t is None and lstat.get("best_T") is not None:
+                best_t = self._i(lstat.get("best_T"))
+
+        progress_pct = round(min(100.0, 100.0 * words_exposed / max(1, max_words)), 2)
+
+        params_blk = cfg.get("params") if isinstance(cfg.get("params"), dict) else {}
+        params_m = latest.get("params_m") or self._f(tsum.get("params_m")) or (
+            round(float(params_blk["total_params"]) / 1e6, 2) if params_blk.get("total_params") else None
+        )
+        non_embed_m = latest.get("non_embed_m") or self._f(tsum.get("non_embed_m")) or (
+            round(float(params_blk["non_embed_params"]) / 1e6, 2) if params_blk.get("non_embed_params") else None
+        )
+        mc_blk = cfg.get("model_config") if isinstance(cfg.get("model_config"), dict) else {}
+        vocab_size = latest.get("vocab_size") or self._i(mc_blk.get("vocab_size")) or (16384 if is_baseline else 32768)
+        optimizer_name = str(latest.get("optimizer") or tsum.get("optimizer") or cfg.get("optimizer") or ("Muon + AdamW" if is_baseline else "AdaMuon + AdamW"))
+        model_name = str(latest.get("model_name") or tsum.get("model_name") or cfg.get("model_name") or (
+            "HyperDelta-RT v2.3 (52.6M BabyLM Strict-Small)" if is_baseline else f"HyperDelta-RT v2.4 ({label})"
+        ))
+
+        # 7. Infer Host cleanly (never hardcoding private hostnames!)
+        host = "Colab"
+        if isinstance(lstat, dict) and (lstat.get("host") or lstat.get("gpu_name")):
+            host = _infer_host_from_gpu(str(lstat.get("host") or ""), str(lstat.get("gpu_name") or ""), default_host="Colab")
+        elif is_baseline or remote_run_blk is not None or remote_eval_blks:
+            host = remote_host_label or "2x RTX 3090"
+        elif cfg.get("world_size") == 2:
+            host = remote_host_label or "2x RTX 3090"
+
+        # 8. Determine crisp per-run status & phase
+        rem_now = remote_now_epoch or now_local
+        rem_prog_age = (rem_now - rem_prog_mtime) if rem_prog_mtime else None
+        rem_eval_age = (rem_now - rem_eval_log_mtime) if rem_eval_log_mtime else None
+        loc_prog_age = (now_local - local_prog_mtime) if local_prog_mtime else None
+        loc_eval_age = (now_local - local_eval_log_mtime) if local_eval_log_mtime else None
+
+        is_train_complete = (
+            str(tsum.get("status", "")).lower() in ("complete", "done")
+            or str(latest.get("status", "")).lower() in ("complete", "done")
+            or words_exposed >= int(max_words * 0.995)
+        )
+        is_eval_active = (
+            bool(ev["active_tasks"])
+            or (ev["eval_running_explicit"] is True)
+            or (rem_eval_age is not None and rem_eval_age <= 210.0 and remote_max_util > 10.0 and not ev["all_7_done"])
+            or (loc_eval_age is not None and loc_eval_age <= 210.0 and not ev["all_7_done"])
+            or (isinstance(lstat, dict) and lstat.get("is_active") and str(lstat.get("state", "")).lower() in ("evaluating", "eval"))
+        )
+
+        status = "queued"
+        phase = "Queued"
+        eval_stage_label = ""
+
+        if is_baseline:
+            if is_eval_active:
+                status = "evaluating"
+                eval_stage_label = "EVALUATING (Super)GLUE" if ev["tasks"]["glue"] is None else "EVALUATING (babylm-eval)"
+                phase = "Eval"
+            elif is_train_complete or ev["ready"]:
+                status = "complete"
+                done_g = sum(1 for v in ev["glue_subtasks"].values() if v is not None)
+                phase = "Baseline (7/7)" if ev["all_7_done"] else f"Baseline (6/6 ZS · {done_g}/7 GLUE)"
+            else:
+                status = "idle"
+                phase = "Baseline"
+        else:
+            if is_eval_active:
+                status = "evaluating"
+                eval_stage_label = "EVALUATING (Super)GLUE" if (ev["zs_6task_avg"] is not None and ev["tasks"]["glue"] is None) else "EVALUATING (babylm-eval)"
+                phase = "GLUE Eval" if (ev["zs_6task_avg"] is not None and ev["tasks"]["glue"] is None) else "Evaluating"
+            elif isinstance(lstat, dict) and lstat.get("is_active"):
+                st_l = str(lstat.get("state") or "").lower()
+                if st_l in ("evaluating", "eval"):
+                    status = "evaluating"
+                    eval_stage_label = "EVALUATING (babylm-eval)"
+                    phase = lstat.get("phase") or "Evaluating"
+                else:
+                    status = "training"
+                    phase = (lstat.get("phase") or "Training").title()
+            elif is_train_complete:
+                status = "complete"
+                if ev["all_7_done"]:
+                    phase = "7/7 Eval Done"
+                elif ev["zs_6task_avg"] is not None:
+                    phase = "6/6 ZS Done"
+                else:
+                    phase = "Trained"
+            elif ordered_all or cfg:
+                recent_prog = (rem_prog_age is not None and rem_prog_age <= 1800.0) or (loc_prog_age is not None and loc_prog_age <= 1800.0)
+                if isinstance(lstat, dict) and str(lstat.get("state") or "").lower() in ("failed", "error"):
+                    status = "error"
+                    phase = "Error"
+                elif isinstance(lstat, dict) and str(lstat.get("state") or "").lower() in ("stopped", "cancelled", "canceled"):
+                    status = "stopped"
+                    phase = "Stopped"
+                elif recent_prog or (remote_run_blk is not None and remote_max_util > 10.0) or not (rem_prog_age or loc_prog_age):
+                    status = "training"
+                    phase = "Training"
+                else:
+                    status = "stopped"
+                    phase = "Paused"
+            elif ev["ready"]:
+                status = "complete"
+                phase = "7/7 Eval Done" if ev["all_7_done"] else "6/6 ZS Done"
+
+        ev["eval_stage_label"] = eval_stage_label
+
+        # 9. Log tail selection for this run
+        if status == "evaluating" and ev["finetune_log_tail"]:
+            log_tail = ev["finetune_log_tail"]
+        elif status == "evaluating" and (rem_eval_logs or local_eval_logs):
+            log_tail = "\n".join((rem_eval_logs or local_eval_logs)[-80:])[-10000:]
+        elif rem_logs or local_logs:
+            chosen_l = rem_logs if (use_remote_prog and rem_logs) else (local_logs or rem_logs)
+            log_tail = "\n".join(chosen_l[-80:])[-10000:]
+        elif ordered_all:
+            log_tail = self._synth_progress_log(ordered_all, run_id)
+        elif isinstance(lstat, dict) and lstat.get("latest_line"):
+            log_tail = f"[{lstat.get('updated_utc', '')}] {lstat['latest_line']}"
+        elif status == "queued":
+            log_tail = f"(Queued — waiting for {run_id} on {host} to emit live_status.json / progress JSONL...)"
+        else:
+            log_tail = f"(Waiting for {run_id} training log...)"
+
+        updated_utc = (
+            (lstat.get("updated_utc") if isinstance(lstat, dict) and lstat.get("updated_utc") else None)
+            or (latest.get("timestamp_utc") if latest.get("timestamp_utc") else None)
+            or (datetime.fromtimestamp(local_prog_mtime, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC") if local_prog_mtime else None)
+            or (datetime.fromtimestamp(rem_prog_mtime, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC") if rem_prog_mtime else None)
+        )
+
+        eval_subtasks = {
+            "tasks": ev["tasks"],
+            "glue_subtasks": ev["glue_subtasks"],
+            "global_piqa_subtasks": ev["global_piqa_subtasks"],
+            "reading_detail": ev["reading_detail"],
+            "active_tasks": ev["active_tasks"],
+            "active_task_details": ev["active_task_details"],
+            "live_glue_avg": ev["live_glue_avg"],
+            "live_glue_count": ev["live_glue_count"],
+            "live_nlp_average": ev["live_nlp_average"],
+            "by_T": ev["by_T"],
+            "eval_T": ev["eval_T"],
+            "all_7_done": ev["all_7_done"],
+            "eval_stage_label": ev["eval_stage_label"],
+            "projected_nlp_average": ev["projected_nlp_average"],
+        }
+
+        summary_item = {
+            "run_id": run_id,
+            "label": label,
+            "short_label": short_label,
+            "host": host,
+            "status": status,
+            "phase": phase,
+            "words_exposed": words_exposed,
+            "max_words": max_words,
+            "progress_pct": progress_pct,
+            "step": step,
+            "max_steps": max_steps,
+            "epoch": round(epoch, 2),
+            "max_epochs": round(max_words / 10_000_000.0, 1),
+            "tok_per_sec": round(float(tok_per_sec), 1) if tok_per_sec is not None else None,
+            "eta_sec": round(float(eta_sec), 1) if eta_sec is not None else None,
+            "latest_train_loss": round(float(latest_loss), 4) if latest_loss is not None else None,
+            "params_m": round(float(params_m), 2) if params_m is not None else None,
+            "non_embed_m": round(float(non_embed_m), 2) if non_embed_m is not None else None,
+            "optimizer": optimizer_name,
+            "vocab_size": vocab_size,
+            "best_dev_ppl": round(float(best_dev_ppl), 3) if best_dev_ppl is not None else None,
+            "best_dev_word_ppl": round(float(best_dev_word_ppl), 3) if best_dev_word_ppl is not None else None,
+            "best_bpb": round(float(best_bpb), 4) if best_bpb is not None else None,
+            "best_T": best_t,
+            "zs_6task_avg": ev["zs_6task_avg"],
+            "glue_avg": ev["glue_avg"],
+            "live_glue_avg": ev["live_glue_avg"],
+            "live_nlp_average": ev["live_nlp_average"],
+            "nlp_average": ev["nlp_average"],
+            "projected_rank": ev["projected_rank"],
+            "reading": ev["reading"],
+            "eval_subtasks": eval_subtasks,
+            "is_baseline": is_baseline,
+            "source": source,
+            "updated_utc": updated_utc,
+            "_sort_order": (order_key, run_id),
+        }
+
+        run_detail = {
+            "run_id": run_id,
+            "label": label,
+            "short_label": short_label,
+            "host": host,
+            "is_baseline": is_baseline,
+            "phase": phase,
+            "model_name": model_name,
+            "params_m": summary_item["params_m"],
+            "non_embed_m": summary_item["non_embed_m"],
+            "optimizer": optimizer_name,
+            "vocab_size": vocab_size,
+            "words_exposed": words_exposed,
+            "max_words": max_words,
+            "progress_pct": progress_pct,
+            "epoch": summary_item["epoch"],
+            "max_epochs": summary_item["max_epochs"],
+            "step": step,
+            "max_steps": max_steps,
+            "tok_per_sec": summary_item["tok_per_sec"],
+            "eta_sec": summary_item["eta_sec"],
+            "latest_train_loss": summary_item["latest_train_loss"],
+            "best_dev_ppl": summary_item["best_dev_ppl"],
+            "best_dev_word_ppl": summary_item["best_dev_word_ppl"],
+            "best_bpb": summary_item["best_bpb"],
+            "best_T": best_t,
+            "zs_6task_avg": ev["zs_6task_avg"],
+            "glue_avg": ev["glue_avg"],
+            "selected_candidate": tsum.get("selected_candidate") if isinstance(tsum, dict) else None,
+            "legal_cap_ok": words_exposed <= max_words,
+        }
+
+        m_wave = re.match(r"^w(\d+)_", run_id)
+        wave_num = int(m_wave.group(1)) if m_wave else (0 if is_baseline else 1)
+
+        return {
+            "summary": summary_item,
+            "status": status,
+            "source": source,
+            "run": run_detail,
+            "curves": curves,
+            "comparison_curve": {
+                "run_id": run_id,
+                "label": label,
+                "short_label": short_label,
+                "host": host,
+                "status": status,
+                "is_baseline": is_baseline,
+                "wave_num": wave_num,
+                "is_wave2": wave_num == 2,
+                "is_wave3": wave_num == 3,
+                "is_wave4": wave_num == 4,
+                "is_wave5": wave_num >= 5,
+                "words_m": round(float(words_exposed) / 1e6, 2),
+                "best_dev_word_ppl": summary_item["best_dev_word_ppl"],
+                "best_dev_ppl": summary_item["best_dev_ppl"],
+                "best_ema_marker": best_ema_marker,
+                "points": cmp_points,
+            },
+            "eval": ev,
+            "log_tail": log_tail,
+        }
+
+    def _build_bundle(self) -> Dict[str, Any]:
+        now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+        live_by_run, active_colab_nodes = scan_colab_live_statuses()
+
+        rem_state = self.remote_poller.get() if self.remote_poller is not None else {}
+        rem_blm = self.remote_poller.get_remote_babylm() if self.remote_poller is not None else {}
+        rem_v2 = self.remote_poller.get_remote_babylm_v2() if self.remote_poller is not None else {}
+        rem_gpus = rem_state.get("gpus") or []
+        rem_max_util = float((rem_state.get("aggregate") or {}).get("max_util_pct") or 0.0)
+        if rem_gpus:
+            short_names = [g.get("short_name") or "GPU" for g in rem_gpus]
+            if len(rem_gpus) > 1 and len(set(short_names)) == 1:
+                remote_host_label = f"{len(rem_gpus)}x {short_names[0]}"
+            else:
+                remote_host_label = f"{len(rem_gpus)}x GPU"
+        else:
+            remote_host_label = "2x RTX 3090"
+
+        rem_v2_runs: Dict[str, Dict[str, Any]] = rem_v2.get("runs") if isinstance(rem_v2.get("runs"), dict) else {}
+        rem_v2_evals: Dict[str, Dict[str, Any]] = rem_v2.get("eval_results") if isinstance(rem_v2.get("eval_results"), dict) else {}
+        rem_now_epoch = self._f(rem_v2.get("now_epoch"))
+
+        # Discover all Wave 1 / v2 run IDs across local + remote
+        v2_run_ids: List[str] = []
+        seen_ids: set = set()
+
+        def _add_id(rid: str) -> None:
+            if rid and rid not in seen_ids and rid != self.BASELINE_RUN_ID and not rid.startswith("."):
+                seen_ids.add(rid)
+                v2_run_ids.append(rid)
+
+        if BABYLM_V2_DIR.exists():
+            for d in sorted(BABYLM_V2_DIR.iterdir()):
+                if d.is_dir():
+                    _add_id(d.name)
+        for rid in sorted(rem_v2_runs.keys()):
+            _add_id(rid)
+
+        # Match remote eval_results/<tag> to discovered run_ids (or add standalone if unmatched)
+        evals_for_run: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+        for etag, eblk in sorted(rem_v2_evals.items()):
+            if etag in seen_ids:
+                evals_for_run[etag].append(eblk)
+            else:
+                matched = None
+                for rid in v2_run_ids:
+                    if etag.startswith(f"{rid}_") or etag.startswith(f"{rid}-"):
+                        matched = rid
+                        break
+                if matched:
+                    evals_for_run[matched].append(eblk)
+                else:
+                    _add_id(etag)
+                    evals_for_run[etag].append(eblk)
+
+        built_by_id: Dict[str, Dict[str, Any]] = {}
+        for rid in v2_run_ids:
+            ldir = (BABYLM_V2_DIR / rid) if (BABYLM_V2_DIR / rid).is_dir() else None
+            built_by_id[rid] = self._build_single_run(
+                run_id=rid,
+                is_baseline=False,
+                local_dir=ldir,
+                remote_run_blk=rem_v2_runs.get(rid),
+                remote_eval_blks=evals_for_run.get(rid, []),
+                live_status_local=live_by_run.get(rid),
+                remote_host_label=remote_host_label,
+                remote_now_epoch=rem_now_epoch,
+                remote_max_util=rem_max_util,
+            )
+
+        # Always include preserved Run #1 baseline (results/babylm_2026 + remote hdv23_52m_muon)
+        built_by_id[self.BASELINE_RUN_ID] = self._build_single_run(
+            run_id=self.BASELINE_RUN_ID,
+            is_baseline=True,
+            local_dir=BABYLM_DIR if BABYLM_DIR.is_dir() else None,
+            remote_run_blk=None,
+            remote_eval_blks=[],
+            live_status_local=None,
+            remote_host_label=remote_host_label,
+            remote_now_epoch=rem_now_epoch,
+            remote_max_util=0.0 if any(b["status"] in ("training", "evaluating") and b["source"] == "remote_ssh" for b in built_by_id.values()) else rem_max_util,
+            legacy_rem_blm=rem_blm,
+            legacy_run1_raw=rem_v2.get("run1_raw_eval"),
+            legacy_run1_tsum=rem_v2.get("run1_train_summary"),
+            legacy_run1_cfg=rem_v2.get("run1_run_config"),
+        )
+
+        # Sort runs cleanly: w1_A..F -> other v2 runs -> Run #1 baseline
+        sorted_entries = sorted(built_by_id.values(), key=lambda b: b["summary"]["_sort_order"])
+        runs_list: List[Dict[str, Any]] = []
+        for b in sorted_entries:
+            item = dict(b["summary"])
+            item.pop("_sort_order", None)
+            runs_list.append(item)
+
+        # Pick Best Wave 1 Run (non-baseline with data)
+        wave1_started = [
+            r for r in runs_list
+            if (not r["is_baseline"])
+            and (
+                r["nlp_average"] is not None
+                or r["zs_6task_avg"] is not None
+                or r["best_dev_word_ppl"] is not None
+                or r["best_dev_ppl"] is not None
+                or r["words_exposed"] > 0
+                or r["status"] in ("training", "evaluating", "complete")
+            )
+        ]
+
+        def _wave1_rank_key(r: Dict[str, Any]) -> Tuple[int, float, int, float, int, float, int, float, int]:
+            return (
+                1 if r["nlp_average"] is not None else 0,
+                float(r["nlp_average"] or -1.0),
+                1 if r["zs_6task_avg"] is not None else 0,
+                float(r["zs_6task_avg"] or -1.0),
+                1 if r["best_dev_word_ppl"] is not None else 0,
+                -float(r["best_dev_word_ppl"] if r["best_dev_word_ppl"] is not None else 1e9),
+                1 if r["best_dev_ppl"] is not None else 0,
+                -float(r["best_dev_ppl"] if r["best_dev_ppl"] is not None else 1e9),
+                int(r["words_exposed"] or 0),
+            )
+
+        best_wave1_run = max(wave1_started, key=_wave1_rank_key) if wave1_started else None
+        best_wave1_run_id = best_wave1_run["run_id"] if best_wave1_run else None
+
+        # Pick single best v2.4 (Wave 1 w1_*) run for uncluttered default overlay comparison
+        v24_runs = [r for r in runs_list if (not r["is_baseline"]) and r["run_id"].startswith("w1_") and (r["best_dev_word_ppl"] is not None or r["nlp_average"] is not None)]
+        best_v24_run_id: Optional[str] = None
+        if v24_runs:
+            best_v24 = max(
+                v24_runs,
+                key=lambda r: (
+                    1 if r["nlp_average"] is not None else 0,
+                    float(r["nlp_average"] or -1.0),
+                    1 if r["best_dev_word_ppl"] is not None else 0,
+                    -float(r["best_dev_word_ppl"] if r["best_dev_word_ppl"] is not None else 1e9),
+                ),
+            )
+            best_v24_run_id = best_v24["run_id"]
+
+        # Curated uncluttered default overlay filter ('key' mode):
+        # - If Wave 5+ exists: all w5_* + all w4_* (up to 2) + best w3_* + best w2_* + best w1_* + Run #1
+        # - Else if Wave 4 exists: all w4_* + best w3_* + top-2 w2_* + best w1_* + Run #1
+        # - Else: all w3_* + all w2_* + best w1_* + Run #1
+        def _ov_quality_key(r: Dict[str, Any]) -> Tuple[int, float, int, float, int, float, int, float, int]:
+            return (
+                1 if r["nlp_average"] is not None else 0,
+                float(r["nlp_average"] or -1.0),
+                1 if r["live_nlp_average"] is not None else 0,
+                float(r["live_nlp_average"] or -1.0),
+                1 if r["zs_6task_avg"] is not None else 0,
+                float(r["zs_6task_avg"] or -1.0),
+                1 if r["best_dev_word_ppl"] is not None else 0,
+                -float(r["best_dev_word_ppl"] if r["best_dev_word_ppl"] is not None else 1e9),
+                int(r["words_exposed"] or 0),
+            )
+
+        def _wave_num_of(rid: str, is_base: bool) -> int:
+            mw = re.match(r"^w(\d+)_", rid)
+            return int(mw.group(1)) if mw else (0 if is_base else 1)
+
+        w5_plus_runs = [r for r in runs_list if (not r["is_baseline"]) and _wave_num_of(r["run_id"], False) >= 5]
+        w4_runs = [r for r in runs_list if (not r["is_baseline"]) and _wave_num_of(r["run_id"], False) == 4]
+        w3_runs = [r for r in runs_list if (not r["is_baseline"]) and _wave_num_of(r["run_id"], False) == 3]
+        w2_runs = [r for r in runs_list if (not r["is_baseline"]) and _wave_num_of(r["run_id"], False) == 2]
+
+        default_overlay_set: set = set()
+        for r in w5_plus_runs:
+            default_overlay_set.add(r["run_id"])
+        if w4_runs:
+            if w5_plus_runs:
+                for r in sorted(w4_runs, key=_ov_quality_key, reverse=True)[:2]:
+                    default_overlay_set.add(r["run_id"])
+            else:
+                for r in w4_runs:
+                    default_overlay_set.add(r["run_id"])
+        if w3_runs:
+            if w5_plus_runs or w4_runs:
+                default_overlay_set.add(max(w3_runs, key=_ov_quality_key)["run_id"])
+            else:
+                for r in w3_runs:
+                    default_overlay_set.add(r["run_id"])
+        if w2_runs:
+            if w5_plus_runs:
+                default_overlay_set.add(max(w2_runs, key=_ov_quality_key)["run_id"])
+            elif w4_runs:
+                for r in sorted(w2_runs, key=_ov_quality_key, reverse=True)[:2]:
+                    default_overlay_set.add(r["run_id"])
+            else:
+                for r in w2_runs:
+                    default_overlay_set.add(r["run_id"])
+        if best_v24_run_id:
+            default_overlay_set.add(best_v24_run_id)
+        default_overlay_set.add(self.BASELINE_RUN_ID)
+        default_overlay_ids = [r["run_id"] for r in runs_list if r["run_id"] in default_overlay_set]
+
+        comparison_curves: Dict[str, Any] = {}
+        for r_item in runs_list:
+            rid = r_item["run_id"]
+            if rid in built_by_id and "comparison_curve" in built_by_id[rid]:
+                comparison_curves[rid] = built_by_id[rid]["comparison_curve"]
+
+        # Pick Default Active Run (actively training/evaluating latest wave w4 -> w3 -> w2 -> w1 -> best -> Run #1)
+        active_w1 = [r for r in runs_list if (not r["is_baseline"]) and r["status"] in ("training", "evaluating")]
+        if active_w1:
+            def _w_pri(rid: str) -> int:
+                mw = re.match(r"^w(\d+)_", rid)
+                return int(mw.group(1)) if mw else 1
+            active_w1.sort(key=lambda r: (_w_pri(r["run_id"]), 1 if r["status"] == "evaluating" else 0, r["words_exposed"]), reverse=True)
+            active_run_id = active_w1[0]["run_id"]
+        elif best_wave1_run_id is not None:
+            active_run_id = best_wave1_run_id
+        else:
+            active_run_id = self.BASELINE_RUN_ID
+
+        return {
+            "updated_utc": now,
+            "active_run_id": active_run_id,
+            "best_wave1_run_id": best_wave1_run_id,
+            "best_wave1_run": best_wave1_run,
+            "best_v24_run_id": best_v24_run_id,
+            "default_overlay_ids": default_overlay_ids,
+            "runs": runs_list,
+            "comparison_curves": comparison_curves,
+            "by_id": built_by_id,
+            "colab_live_nodes": active_colab_nodes,
+            "leaderboard_refs": [dict(x) for x in self.LEADERBOARD_REFS],
+        }
+
+    def _select_view(self, bundle: Dict[str, Any], run_id: Optional[str] = None) -> Dict[str, Any]:
+        by_id: Dict[str, Dict[str, Any]] = bundle.get("by_id") or {}
+        chosen_id = run_id if (run_id and run_id in by_id) else bundle.get("active_run_id")
+        if chosen_id not in by_id and by_id:
+            chosen_id = next(iter(by_id.keys()))
+        chosen = by_id.get(chosen_id) or {
+            "status": "idle",
+            "source": "none",
+            "run": {},
+            "curves": [],
+            "eval": {},
+            "log_tail": "(Waiting for BabyLM 2026 training log...)",
+        }
+        return {
+            "updated_utc": bundle["updated_utc"],
+            "selected_run_id": chosen_id,
+            "active_run_id": bundle["active_run_id"],
+            "best_wave1_run_id": bundle["best_wave1_run_id"],
+            "best_wave1_run": bundle["best_wave1_run"],
+            "best_v24_run_id": bundle["best_v24_run_id"],
+            "default_overlay_ids": bundle["default_overlay_ids"],
+            "status": chosen["status"],
+            "source": chosen["source"],
+            "run": chosen["run"],
+            "curves": chosen["curves"],
+            "eval": chosen["eval"],
+            "runs": bundle["runs"],
+            "comparison_curves": bundle["comparison_curves"],
+            "colab_live_nodes": bundle["colab_live_nodes"],
+            "leaderboard_refs": bundle["leaderboard_refs"],
+            "log_tail": chosen["log_tail"],
+        }
 
 
 # ---------------------------------------------------------------------------
@@ -3055,10 +5191,54 @@ class CurveScanner:
                 deep_em = _pct(max(ev2["adaptive_halt"], key=lambda x: float(x.get("exact_match", -1.0))).get("exact_match"))
             ev10_em = _pct(r.get("eval_10k_em") if r.get("eval_10k_em") is not None else (r.get("eval_10k") or {}).get("exact_match"))
             if ev10_em is not None and rd_i >= 1:
+                ev10_blk = r.get("eval_10k") if isinstance(r.get("eval_10k"), dict) else {}
+                ah10 = ev10_blk.get("adaptive_halt") if isinstance(ev10_blk.get("adaptive_halt"), list) else []
+                fast10 = ev10_blk.get("fast_k2_t32") if isinstance(ev10_blk.get("fast_k2_t32"), dict) else {}
+                ladder_10k: List[Dict[str, Any]] = []
+                if fast10.get("exact_match") is not None:
+                    ladder_10k.append(
+                        {
+                            "label": "Fast (K=2, T=32)",
+                            "em_pct": _pct(fast10.get("exact_match")),
+                            "avg_T": 32.0,
+                            "flops_gf": round(float(fast10.get("flops_per_ex", 0.0)) / 1e9, 1) if fast10.get("flops_per_ex") else None,
+                            "ms": round(float(fast10.get("ms_per_ex", 0.0)), 2) if fast10.get("ms_per_ex") else None,
+                        }
+                    )
+                strata_10k: List[Dict[str, Any]] = []
+                for it in ah10:
+                    kv = it.get("K")
+                    emv = _pct(it.get("exact_match"))
+                    if kv is not None and emv is not None:
+                        ladder_10k.append(
+                            {
+                                "label": f"Adaptive K={int(kv)} (T≤256)",
+                                "K": int(kv),
+                                "em_pct": emv,
+                                "avg_T": round(float(it.get("avg_T", 0.0)), 1),
+                                "flops_gf": round(float(it.get("avg_flops_per_ex", 0.0)) / 1e9, 1) if it.get("avg_flops_per_ex") else None,
+                                "ms": round(float(it.get("ms_per_ex", 0.0)), 2) if it.get("ms_per_ex") else None,
+                            }
+                        )
+                        if int(kv) == 16 and isinstance(it.get("rating_strata"), dict):
+                            rs = it["rating_strata"]
+                            for sk, slbl in [("r0", "Easy (r0)"), ("r1_19", "Medium (r1–19)"), ("r20p", "Extreme (r20+)")]:
+                                if sk in rs and isinstance(rs[sk], dict):
+                                    strata_10k.append(
+                                        {
+                                            "key": sk,
+                                            "label": slbl,
+                                            "n": int(rs[sk].get("n", 0)),
+                                            "em_pct": _pct(rs[sk].get("exact_match")),
+                                            "avg_T": round(float(rs[sk].get("avg_T", 0.0)), 1) if rs[sk].get("avg_T") is not None else None,
+                                        }
+                                    )
                 final_10k = {
                     "round": rd_i,
                     "em_pct": ev10_em,
                     "avg_T": round(float(r.get("eval_10k_avg_T") or r.get("deep_avg_T") or 0.0), 1) if (r.get("eval_10k_avg_T") or r.get("deep_avg_T")) else None,
+                    "ladder": ladder_10k,
+                    "strata": strata_10k,
                 }
             id_val_em = _pct(r.get("id_val_em"))
             pool_sz = r.get("verified_pool_size") or r.get("total_train_pool") or sp_blk.get("cumulative_train_pool") or (1000 if rd_i == 0 else None)
@@ -4119,706 +6299,893 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>Latent Recurrent Transformer — Live Mission Control & Zero-CoT Playground</title>
+<title>HyperDelta-RT — Research Mission Control</title>
 <style>
   :root {
-    --bg: #070b14;
-    --card: #101727;
-    --card2: #151f33;
-    --border: #23314d;
-    --text: #e6eefc;
-    --muted: #8fa3c8;
-    --cyan: #38bdf8;
+    --bg: #090d16;
+    --surface: #0f1624;
+    --surface-2: #141d2e;
+    --border: rgba(148, 163, 184, 0.14);
+    --border-strong: rgba(148, 163, 184, 0.24);
+    --text: #eef2f9;
+    --text-2: #cbd5e1;
+    --muted: #8b9bb4;
     --emerald: #34d399;
+    --cyan: #38bdf8;
+    --violet: #a78bfa;
     --amber: #fbbf24;
     --rose: #fb7185;
-    --violet: #a78bfa;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   }
+
   * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; background: var(--bg); color: var(--text); }
   body {
-    margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
-    background: radial-gradient(circle at top right, #111c36 0%, var(--bg) 52%);
-    color: var(--text); min-height: 100vh;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+    -webkit-font-smoothing: antialiased;
+    min-height: 100vh;
+    line-height: 1.5;
   }
+
+  /* Minimal Sticky Top Navigation (Zero Hardware Clutter) */
   header {
     position: sticky; top: 0; z-index: 40;
-    background: rgba(7, 11, 20, 0.88); backdrop-filter: blur(12px);
+    background: rgba(9, 13, 22, 0.88);
+    backdrop-filter: blur(14px);
     border-bottom: 1px solid var(--border);
-    padding: 14px 24px; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px;
   }
-  .brand { display: flex; align-items: center; gap: 12px; }
-  .pulse {
-    width: 11px; height: 11px; border-radius: 50%; background: var(--emerald);
-    box-shadow: 0 0 12px var(--emerald); animation: pulse 2s infinite;
+  .nav-inner {
+    max-width: 1240px; margin: 0 auto; padding: 12px 24px;
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 14px;
   }
-  @keyframes pulse { 0%,100%{opacity:1;transform:scale(1)} 50%{opacity:.5;transform:scale(1.25)} }
-  h1 { margin: 0; font-size: 18px; font-weight: 700; letter-spacing: -0.02em; }
-  .sub { font-size: 12px; color: var(--muted); }
-  .tabs { display: flex; gap: 8px; flex-wrap: wrap; }
-  .bar-wrap { display: inline-flex; align-items: center; gap: 8px; min-width: 118px; justify-content: flex-end; }
-  .bar-bg { width: 64px; height: 7px; background: #1a253d; border-radius: 99px; overflow: hidden; display: inline-block; }
-  .bar-fill { height: 100%; border-radius: 99px; }
-  tr.ours-pending { background: rgba(167,139,250,.11); }
-  tr.ours-pending td:first-child { color: var(--violet); font-weight: 700; }
+  .brand { display: flex; align-items: center; gap: 10px; }
+  .dot-live {
+    width: 8px; height: 8px; border-radius: 50%; background: var(--emerald);
+    box-shadow: 0 0 10px rgba(52, 211, 153, 0.7);
+  }
+  .brand-title { font-size: 15px; font-weight: 700; letter-spacing: -0.02em; color: var(--text); }
+  .brand-sub { font-size: 11.5px; color: var(--muted); margin-left: 6px; font-family: var(--mono); }
+
+  .tabs {
+    display: flex; flex-wrap: wrap; gap: 4px;
+    background: var(--surface); border: 1px solid var(--border);
+    padding: 4px; border-radius: 11px;
+  }
   .tab-btn {
-    background: var(--card); color: var(--muted); border: 1px solid var(--border);
-    padding: 8px 15px; border-radius: 9px; cursor: pointer; font-weight: 600; font-size: 13px;
-    transition: all .15s;
+    background: transparent; color: var(--muted); border: none;
+    padding: 7px 14px; border-radius: 8px; cursor: pointer;
+    font-size: 13px; font-weight: 600; transition: color .15s, background .15s;
   }
-  .tab-btn:hover { color: var(--text); border-color: var(--cyan); }
-  .tab-btn.active { background: linear-gradient(135deg, #16325c, #1d2847); color: #fff; border-color: var(--cyan); box-shadow: 0 0 16px rgba(56,189,248,.18); }
-  main { max-width: 1440px; margin: 0 auto; padding: 20px 24px 56px; }
+  .tab-btn:hover { color: var(--text); }
+  .tab-btn.active {
+    background: var(--surface-2); color: var(--text);
+    box-shadow: inset 0 0 0 1px rgba(52, 211, 153, 0.32);
+  }
+
+  /* Main Layout */
+  main { max-width: 1240px; margin: 0 auto; padding: 26px 24px 72px; }
   .panel { display: none; }
-  .panel.active { display: block; }
-  .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(460px, 100%), 1fr)); gap: 18px; }
-  .grid-3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(360px, 100%), 1fr)); gap: 16px; margin-bottom: 18px; }
-  .grid-4 { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr)); gap: 14px; margin-bottom: 18px; }
-  .gpu-unit-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 10px; margin-top: 8px; }
-  .gpu-unit {
-    background: #091021; border: 1px solid #223557; border-radius: 10px; padding: 10px 12px;
-  }
-  .gpu-unit-head {
-    display: flex; justify-content: space-between; align-items: center; gap: 6px;
-    font-size: 12px; font-weight: 700; margin-bottom: 7px;
-  }
-  .hw-row {
-    display: flex; align-items: center; justify-content: space-between; gap: 8px;
-    font-size: 11.5px; margin-bottom: 6px; font-family: ui-monospace, Consolas, monospace;
-  }
-  .hw-bar-lg {
-    flex: 1; height: 8px; background: #142038; border-radius: 99px; overflow: hidden; min-width: 60px;
-  }
-  .hw-bar-lg > span { display: block; height: 100%; border-radius: 99px; transition: width .35s ease; }
-  .spark-box {
-    margin-top: 9px; background: #060b16; border: 1px solid #1b2b47; border-radius: 8px;
-    padding: 6px 8px 4px;
-  }
-  .spark-head {
-    display: flex; justify-content: space-between; align-items: center; gap: 6px;
-    font-size: 10.5px; color: var(--muted); margin-bottom: 3px; font-family: ui-monospace, Consolas, monospace;
-  }
+  .panel.active { display: flex; flex-direction: column; gap: 22px; }
+
+  /* Spacious Minimal Cards */
   .card {
-    background: var(--card); border: 1px solid var(--border); border-radius: 14px;
-    padding: 18px; box-shadow: 0 10px 28px rgba(0,0,0,.35);
+    background: var(--surface); border: 1px solid var(--border);
+    border-radius: 14px; padding: 22px 24px;
   }
-  .card h2 { margin: 0 0 10px; font-size: 15px; font-weight: 700; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-  .card h3 { margin: 14px 0 8px; font-size: 13px; color: var(--cyan); text-transform: uppercase; letter-spacing: .06em; }
-  .kpi-val { font-size: 26px; font-weight: 800; letter-spacing: -0.02em; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
-  .kpi-lbl { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: .07em; margin-bottom: 4px; }
-  .badge {
-    display: inline-flex; align-items: center; padding: 3px 9px; border-radius: 999px;
-    font-size: 11px; font-weight: 700; letter-spacing: .03em; font-family: ui-monospace, monospace;
+  .card-head {
+    display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between;
+    gap: 10px; margin-bottom: 16px;
   }
-  .b-pass { background: rgba(52,211,153,.14); color: var(--emerald); border: 1px solid rgba(52,211,153,.4); }
-  .b-warn { background: rgba(251,191,36,.14); color: var(--amber); border: 1px solid rgba(251,191,36,.4); }
-  .b-info { background: rgba(56,189,248,.14); color: var(--cyan); border: 1px solid rgba(56,189,248,.4); }
-  .b-fail { background: rgba(251,113,133,.14); color: var(--rose); border: 1px solid rgba(251,113,133,.4); }
-  .b-vio  { background: rgba(167,139,250,.15); color: var(--violet); border: 1px solid rgba(167,139,250,.4); }
-  .term {
-    background: #05080f; border: 1px solid #1d2a42; border-radius: 10px;
-    padding: 12px; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 11.5px;
-    line-height: 1.48; color: #b7c9e8; max-height: 360px; overflow: auto; white-space: pre-wrap; word-break: break-word;
+  .card-title { margin: 0; font-size: 15.5px; font-weight: 700; letter-spacing: -0.015em; }
+  .card-sub { font-size: 12.5px; color: var(--muted); margin-top: 2px; }
+  .section-lbl {
+    font-size: 11px; font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase;
+    color: var(--muted); margin: 0 0 10px;
   }
-  table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
-  th, td { padding: 8px 10px; text-align: left; border-bottom: 1px solid rgba(35,49,77,.65); }
-  th { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: .05em; }
-  td.num, th.num { text-align: right; font-family: ui-monospace, Consolas, monospace; }
-  tr.hl { background: rgba(56,189,248,.09); }
-  tr.hl td:first-child { color: var(--cyan); font-weight: 700; }
-  .pillars-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 12px; margin-bottom: 18px; }
-  .pillar-card { background: var(--card2); border: 1px solid var(--border); border-radius: 11px; padding: 12px; }
-  .fig-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(420px, 100%), 1fr)); gap: 16px; }
-  .fig-card { background: var(--card2); border: 1px solid var(--border); border-radius: 12px; padding: 12px; }
-  .fig-card img { width: 100%; border-radius: 8px; cursor: zoom-in; background: #fff; }
-  .ctrl-row { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin: 10px 0 14px; }
-  select, input[type="text"], textarea {
-    background: #0a1020; color: var(--text); border: 1px solid var(--border);
-    border-radius: 8px; padding: 8px 11px; font-family: ui-monospace, Consolas, monospace; font-size: 13px;
+  .muted { color: var(--muted); font-size: 12.5px; }
+  .mono { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+
+  /* Subtle Pills */
+  .pill {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 3px 10px; border-radius: 999px;
+    font-size: 11.5px; font-weight: 600; font-family: var(--mono);
+    border: 1px solid var(--border); color: var(--text-2); background: var(--surface-2);
+    white-space: nowrap;
   }
-  input[type="text"]:focus, textarea:focus, select:focus { outline: none; border-color: var(--cyan); }
-  button.action {
-    background: linear-gradient(135deg, #0284c7, #6366f1); color: #fff; border: none;
-    padding: 8px 16px; border-radius: 8px; font-weight: 700; font-size: 13px; cursor: pointer;
+  .pill-ok   { color: var(--emerald); border-color: rgba(52,211,153,.32); background: rgba(52,211,153,.09); }
+  .pill-info { color: var(--cyan);    border-color: rgba(56,189,248,.32); background: rgba(56,189,248,.09); }
+  .pill-vio  { color: var(--violet);  border-color: rgba(167,139,250,.32); background: rgba(167,139,250,.09); }
+  .pill-warn { color: var(--amber);   border-color: rgba(251,191,36,.32); background: rgba(251,191,36,.09); }
+  .pill-idle { color: var(--muted);   border-color: var(--border); background: transparent; }
+
+  /* Grids */
+  .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(460px, 100%), 1fr)); gap: 20px; }
+  .grid-65-35 { display: grid; grid-template-columns: minmax(0, 1.85fr) minmax(0, 1fr); gap: 20px; }
+  .hero-4 {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 14px;
   }
-  button.action:hover { filter: brightness(1.12); }
-  button.mini {
-    background: var(--card2); color: var(--muted); border: 1px solid var(--border);
-    padding: 5px 10px; border-radius: 7px; font-size: 11.5px; cursor: pointer; font-weight: 600;
+  .metric-tile {
+    background: var(--surface); border: 1px solid var(--border);
+    border-radius: 12px; padding: 16px 18px;
   }
-  button.mini:hover { color: var(--text); border-color: var(--cyan); }
-  /* Sudoku 6x6 */
-  .sud-grid {
-    display: grid; grid-template-columns: repeat(6, 46px); grid-template-rows: repeat(6, 46px);
-    gap: 2px; background: #1c2942; padding: 4px; border-radius: 10px; width: fit-content; border: 2px solid #39507a;
-  }
-  .sud-cell {
-    display: flex; align-items: center; justify-content: center; font-size: 20px; font-weight: 800;
-    font-family: ui-monospace, Consolas, monospace; border-radius: 5px; background: #0e1628; transition: background .18s;
-  }
-  .sud-cell.clue { background: #162544; color: #7dd3fc; }
-  .sud-cell.ok   { background: rgba(16,185,129,.22); color: #6ee7b7; border: 1px solid rgba(52,211,153,.45); }
-  .sud-cell.bad  { background: rgba(244,63,94,.24); color: #fda4af; border: 1px solid rgba(251,113,133,.55); }
-  .sud-cell.b-right { border-right: 3px solid #60a5fa; }
-  .sud-cell.b-bot   { border-bottom: 3px solid #60a5fa; }
-  /* Maze 11x11 */
-  .mz-grid {
-    display: grid; grid-template-columns: repeat(11, 27px); grid-template-rows: repeat(11, 27px);
-    gap: 2px; background: #090e1a; padding: 6px; border-radius: 10px; width: fit-content; border: 1px solid var(--border);
-  }
-  .mz-cell {
-    display: flex; align-items: center; justify-content: center; border-radius: 4px;
-    font-size: 11px; font-weight: 800; font-family: ui-monospace, monospace;
-  }
-  .mz-wall  { background: #1e293b; }
-  .mz-open  { background: #0c1322; }
-  .mz-start { background: #0284c7; color: #fff; box-shadow: 0 0 8px rgba(56,189,248,.6); }
-  .mz-goal  { background: #d97706; color: #fff; box-shadow: 0 0 8px rgba(251,191,36,.6); }
-  .mz-tp    { background: #10b981; box-shadow: 0 0 7px rgba(52,211,153,.6); }
-  .mz-fp    { background: #e11d48; box-shadow: 0 0 7px rgba(251,113,133,.55); }
-  .mz-fn    { background: #0c1322; border: 2px dashed #34d399; }
-  /* Carry digits */
-  .carry-box {
-    background: #060a14; border: 1px solid var(--border); border-radius: 10px; padding: 14px;
-    font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 16px; overflow-x: auto; line-height: 1.8;
-  }
-  .d-ok { color: var(--emerald); font-weight: 800; }
-  .d-bad { color: var(--rose); background: rgba(251,113,133,.22); border-radius: 3px; font-weight: 800; padding: 0 1px; }
-  /* Lightbox */
-  #lightbox {
-    display: none; position: fixed; inset: 0; z-index: 90; background: rgba(3,6,12,.92);
-    align-items: center; justify-content: center; padding: 24px; cursor: zoom-out;
-  }
-  #lightbox img { max-width: 96vw; max-height: 92vh; border-radius: 10px; background: #fff; }
-  input[type="range"] { accent-color: var(--cyan); width: 220px; cursor: pointer; }
-  /* Interactive Live SVG Charts */
-  .chart-wrap {
-    position: relative; background: #070d1a; border: 1px solid #1d2d4a;
-    border-radius: 11px; padding: 10px 10px 6px; user-select: none;
-  }
-  .chart-head {
+  .metric-lbl { font-size: 11px; text-transform: uppercase; letter-spacing: 0.07em; color: var(--muted); font-weight: 600; }
+  .metric-val { font-size: 24px; font-weight: 800; letter-spacing: -0.025em; font-family: var(--mono); font-variant-numeric: tabular-nums; margin: 5px 0 3px; }
+  .metric-sub { font-size: 12px; color: var(--muted); }
+
+  /* Compact Fleet Strip (Tab 1) */
+  .fleet-strip {
     display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
-    gap: 8px; margin-bottom: 6px;
+    gap: 14px; background: var(--surface); border: 1px solid var(--border);
+    border-radius: 13px; padding: 14px 18px;
   }
-  .chart-legend { display: flex; flex-wrap: wrap; gap: 10px; font-size: 11px; color: var(--muted); }
-  .leg-item { display: inline-flex; align-items: center; gap: 5px; font-family: ui-monospace, Consolas, monospace; }
-  .leg-dot { width: 9px; height: 9px; border-radius: 50%; display: inline-block; }
-  .chart-svg { width: 100%; height: auto; display: block; overflow: visible; }
-  .chart-tip {
-    display: none; position: absolute; pointer-events: none; z-index: 25;
-    background: rgba(8, 13, 25, 0.96); border: 1px solid var(--cyan); border-radius: 8px;
-    padding: 8px 10px; font-size: 11.5px; font-family: ui-monospace, Consolas, monospace;
-    box-shadow: 0 8px 24px rgba(0,0,0,.6); min-width: 175px; line-height: 1.55;
+  .fleet-active {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 14px; flex: 1; min-width: 280px;
   }
-  .live-stat-strip {
-    display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; align-items: center;
+  .fleet-node-title { font-size: 13px; font-weight: 700; display: flex; align-items: center; gap: 8px; }
+  .gpu-mini-row { display: flex; flex-wrap: wrap; gap: 10px; flex: 1; }
+  .gpu-mini {
+    background: var(--surface-2); border: 1px solid var(--border); border-radius: 9px;
+    padding: 8px 11px; min-width: 215px; flex: 1;
   }
-  /* Brain Evolution Completions */
-  .evo-pill {
-    background: var(--card2); color: var(--muted); border: 1px solid var(--border);
-    padding: 5px 11px; border-radius: 999px; font-size: 11.5px; font-weight: 700;
-    cursor: pointer; font-family: ui-monospace, Consolas, monospace; transition: all .15s;
+  .gpu-mini-top {
+    display: flex; justify-content: space-between; align-items: center; gap: 8px;
+    font-size: 11.5px; font-weight: 700; margin-bottom: 5px; font-family: var(--mono);
   }
-  .evo-pill:hover { color: var(--text); border-color: var(--cyan); }
-  .evo-pill.active { background: rgba(52,211,153,.18); color: var(--emerald); border-color: var(--emerald); box-shadow: 0 0 10px rgba(52,211,153,.2); }
-  .evo-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(520px, 100%), 1fr)); gap: 12px; }
-  .evo-card {
-    background: var(--card2); border: 1px solid var(--border); border-radius: 11px; padding: 12px 14px;
+  .mini-bar-row {
+    display: flex; align-items: center; gap: 8px; font-size: 11px; color: var(--muted);
+    font-family: var(--mono); margin-bottom: 4px;
   }
-  .evo-cols { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px; margin-top: 8px; }
-  .evo-box {
-    background: #070d1a; border: 1px solid #1c2c4a; border-radius: 8px; padding: 9px 11px;
-    font-size: 12.5px; line-height: 1.55; white-space: pre-wrap; word-break: break-word;
+  .bar-track { flex: 1; height: 6px; background: rgba(148,163,184,.12); border-radius: 99px; overflow: hidden; }
+  .bar-fill  { height: 100%; border-radius: 99px; transition: width .35s ease; }
+  .fleet-idle-pills { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+
+  /* Progress Bar (BabyLM Legal Cap) */
+  .prog-meta {
+    display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline;
+    gap: 8px; margin-bottom: 8px;
   }
-  .evo-box.code { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 11.5px; }
-  .evo-prompt { color: var(--cyan); font-weight: 700; }
-  .evo-gen { color: #e8f1ff; }
-  /* Live Progress Meter & Collapsible Raw Log Drawer */
   .prog-track {
-    width: 100%; height: 10px; background: #0c1426; border: 1px solid #223557;
-    border-radius: 999px; overflow: hidden; margin: 6px 0 8px;
+    width: 100%; height: 10px; background: var(--surface-2); border: 1px solid var(--border);
+    border-radius: 999px; overflow: hidden; margin-bottom: 14px;
   }
   .prog-fill {
     height: 100%; border-radius: 999px;
-    background: linear-gradient(90deg, #38bdf8, #a78bfa, #34d399);
+    background: linear-gradient(90deg, var(--cyan), var(--emerald));
     transition: width .4s ease;
   }
+  .inline-stats {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px;
+    padding: 12px 14px; background: var(--surface-2); border-radius: 10px;
+    border: 1px solid var(--border); margin-bottom: 18px;
+  }
+  .inline-stat-k { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: .06em; }
+  .inline-stat-v { font-size: 15px; font-weight: 700; font-family: var(--mono); margin-top: 2px; }
+
+  /* Segmented Control */
+  .seg {
+    display: inline-flex; gap: 3px; background: var(--surface-2);
+    border: 1px solid var(--border); padding: 3px; border-radius: 9px;
+  }
+  .seg button {
+    background: transparent; color: var(--muted); border: none;
+    padding: 5px 12px; border-radius: 6px; font-size: 12px; font-weight: 600; cursor: pointer;
+  }
+  .seg button:hover { color: var(--text); }
+  .seg button.active { background: var(--surface); color: var(--text); box-shadow: inset 0 0 0 1px var(--border-strong); }
+
+  /* Interactive SVG Charts */
+  .chart-box {
+    position: relative; background: #0b111e; border: 1px solid var(--border);
+    border-radius: 11px; padding: 12px 12px 8px; user-select: none;
+  }
+  .chart-head {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 8px; margin-bottom: 8px;
+  }
+  .chart-legend { display: flex; flex-wrap: wrap; gap: 12px; font-size: 11.5px; color: var(--muted); }
+  .leg-item { display: inline-flex; align-items: center; gap: 5px; font-family: var(--mono); }
+  .leg-dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
+  .chart-svg { width: 100%; height: auto; display: block; overflow: visible; }
+  .chart-tip {
+    display: none; position: absolute; pointer-events: none; z-index: 25;
+    background: rgba(9, 13, 22, 0.96); border: 1px solid var(--border-strong); border-radius: 8px;
+    padding: 8px 11px; font-size: 11.5px; font-family: var(--mono);
+    box-shadow: 0 10px 28px rgba(0,0,0,.55); min-width: 170px; line-height: 1.55;
+  }
+  .empty-state {
+    padding: 56px 18px; text-align: center; color: var(--muted); font-size: 13px;
+  }
+
+  /* Horizontal Leaderboard Bar Chart (BabyLM 2026) */
+  .lb-list { display: flex; flex-direction: column; gap: 11px; }
+  .lb-row { display: grid; grid-template-columns: 230px 1fr 70px; align-items: center; gap: 14px; }
+  .lb-name { font-size: 13px; font-weight: 600; display: flex; align-items: center; gap: 7px; overflow: hidden; }
+  .lb-rank { font-family: var(--mono); font-size: 11.5px; color: var(--muted); min-width: 30px; }
+  .lb-tag { font-size: 10.5px; color: var(--muted); font-family: var(--mono); margin-left: auto; white-space: nowrap; }
+  .lb-track { height: 22px; background: var(--surface-2); border-radius: 6px; overflow: hidden; border: 1px solid var(--border); position: relative; }
+  .lb-fill { height: 100%; border-radius: 5px; transition: width .4s ease; }
+  .lb-score { font-family: var(--mono); font-size: 13.5px; font-weight: 700; text-align: right; }
+  .lb-row.ours .lb-name { color: var(--emerald); }
+  .lb-row.ours .lb-track { border-color: rgba(52, 211, 153, 0.45); }
+  .lb-row.pending .lb-track { border-style: dashed; background: transparent; display: flex; align-items: center; padding-left: 10px; font-size: 11.5px; color: var(--muted); }
+
+  /* Tables */
+  .tbl-wrap { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { padding: 9px 11px; text-align: left; border-bottom: 1px solid var(--border); }
+  th { font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); }
+  td.num, th.num { text-align: right; font-family: var(--mono); font-variant-numeric: tabular-nums; }
+  tr.row-hl { background: rgba(52, 211, 153, 0.07); }
+  tr.row-hl td:first-child { color: var(--emerald); font-weight: 700; }
+  tr.row-edge { background: rgba(56, 189, 248, 0.06); }
+  tr.row-sep td { border-top: 2px solid var(--border-strong); font-weight: 700; }
+
+  /* Sudoku Hero Transformation */
+  .compare-hero {
+    display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; gap: 18px;
+  }
+  .compare-side {
+    background: var(--surface-2); border: 1px solid var(--border); border-radius: 12px; padding: 18px 20px;
+  }
+  .compare-side.after { border-color: rgba(52, 211, 153, 0.42); background: rgba(52, 211, 153, 0.06); }
+  .compare-big { font-size: 34px; font-weight: 800; font-family: var(--mono); letter-spacing: -0.03em; margin: 4px 0; }
+  .compare-arrow { text-align: center; padding: 0 6px; }
+
+  /* Brain Evolution */
+  .ctrl-row { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-bottom: 12px; }
+  select {
+    background: var(--surface-2); color: var(--text); border: 1px solid var(--border);
+    border-radius: 8px; padding: 6px 10px; font-size: 12.5px; font-family: var(--mono);
+  }
+  .evo-pills { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 14px; }
+  .evo-pill {
+    background: var(--surface-2); color: var(--muted); border: 1px solid var(--border);
+    padding: 4px 10px; border-radius: 999px; font-size: 11.5px; font-weight: 600;
+    cursor: pointer; font-family: var(--mono);
+  }
+  .evo-pill:hover { color: var(--text); border-color: var(--border-strong); }
+  .evo-pill.active { background: rgba(52,211,153,.14); color: var(--emerald); border-color: rgba(52,211,153,.45); }
+  .evo-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(460px, 100%), 1fr)); gap: 12px; }
+  .evo-card { background: var(--surface-2); border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px; }
+  .evo-cols { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 10px; margin-top: 8px; }
+  .evo-box {
+    background: #0b111e; border: 1px solid var(--border); border-radius: 8px;
+    padding: 9px 11px; font-size: 12px; line-height: 1.55; white-space: pre-wrap; word-break: break-word;
+  }
+  .evo-box.code { font-family: var(--mono); font-size: 11px; }
+  .evo-prompt { color: var(--cyan); font-weight: 600; }
+
+  /* Figures & Lightbox */
+  .fig-embed {
+    background: var(--surface-2); border: 1px solid var(--border); border-radius: 11px;
+    padding: 12px; text-align: center;
+  }
+  .fig-embed img { width: 100%; border-radius: 7px; cursor: zoom-in; background: #fff; display: block; }
+  .fig-gallery { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(440px, 100%), 1fr)); gap: 18px; }
+  .fig-card { background: var(--surface-2); border: 1px solid var(--border); border-radius: 12px; padding: 14px; }
+  .fig-card img { width: 100%; border-radius: 8px; cursor: zoom-in; background: #fff; display: block; margin-top: 10px; }
+  #lightbox {
+    display: none; position: fixed; inset: 0; z-index: 90;
+    background: rgba(5, 8, 15, 0.92); align-items: center; justify-content: center;
+    padding: 24px; cursor: zoom-out;
+  }
+  #lightbox img { max-width: 96vw; max-height: 92vh; border-radius: 10px; background: #fff; }
+
+  /* Collapsed Raw Log Drawer */
   details.log-drawer {
-    background: var(--card); border: 1px solid var(--border); border-radius: 14px;
-    padding: 12px 16px; box-shadow: 0 8px 24px rgba(0,0,0,.3);
+    background: var(--surface); border: 1px solid var(--border); border-radius: 13px; padding: 13px 18px;
   }
   details.log-drawer summary {
     cursor: pointer; list-style: none; display: flex; flex-wrap: wrap;
-    align-items: center; justify-content: space-between; gap: 10px; font-weight: 700; font-size: 14px;
+    align-items: center; justify-content: space-between; gap: 10px;
+    font-size: 13.5px; font-weight: 600; color: var(--text-2);
   }
   details.log-drawer summary::-webkit-details-marker { display: none; }
+  .term {
+    margin: 12px 0 0; background: #060911; border: 1px solid var(--border); border-radius: 9px;
+    padding: 12px 14px; font-family: var(--mono); font-size: 11.5px; line-height: 1.5;
+    color: #b7c6de; max-height: 280px; overflow: auto; white-space: pre-wrap; word-break: break-word;
+  }
+
+  /* Compact (Super)GLUE Fine-Tune Subtask Strip */
+  .glue-box {
+    background: var(--surface-2); border: 1px solid var(--border); border-radius: 11px;
+    padding: 14px 16px; margin-bottom: 18px;
+  }
+  .glue-grid {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(112px, 1fr));
+    gap: 8px; margin-top: 10px;
+  }
+  .glue-tile {
+    background: #0b111e; border: 1px solid var(--border); border-radius: 8px;
+    padding: 8px 10px; display: flex; flex-direction: column; gap: 3px;
+  }
+  .glue-tile.done { border-color: rgba(52,211,153,.35); }
+  .glue-tile.active { border-color: rgba(56,189,248,.55); background: rgba(56,189,248,.08); }
+  .glue-k { font-size: 10.5px; font-weight: 700; letter-spacing: .05em; text-transform: uppercase; color: var(--muted); font-family: var(--mono); display: flex; align-items: center; justify-content: space-between; gap: 4px; }
+  .glue-v { font-size: 14px; font-weight: 700; font-family: var(--mono); }
+  .glue-sub { font-size: 10.5px; color: var(--text-2); font-family: var(--mono); }
+  .glue-live-badge {
+    display: inline-flex; align-items: center; gap: 4px;
+    font-size: 9.5px; font-weight: 700; color: var(--cyan);
+    padding: 1px 5px; border-radius: 999px;
+    background: rgba(56,189,248,.16); border: 1px solid rgba(56,189,248,.42);
+  }
+  .glue-live-dot {
+    width: 5px; height: 5px; border-radius: 50%; background: var(--cyan);
+    animation: pulseLive 1.4s ease-in-out infinite;
+  }
+  @keyframes pulseLive {
+    0%, 100% { opacity: 1; transform: scale(1); }
+    50% { opacity: 0.35; transform: scale(0.8); }
+  }
+
+  /* Compact Wave 1 Run Switcher (Tab 1) */
+  .run-switcher {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+    margin-bottom: 16px;
+  }
+  .run-pill {
+    display: inline-flex; align-items: center; gap: 7px;
+    background: var(--surface-2); color: var(--text-2);
+    border: 1px solid var(--border); border-radius: 10px;
+    padding: 6px 11px; cursor: pointer;
+    font-size: 12px; font-weight: 600;
+    transition: border-color .15s, background .15s, color .15s;
+  }
+  .run-pill:hover { border-color: var(--border-strong); color: var(--text); }
+  .run-pill.active {
+    background: rgba(52, 211, 153, 0.11);
+    border-color: rgba(52, 211, 153, 0.55);
+    color: var(--text);
+  }
+  .run-pill.baseline { border-style: dashed; }
+  .run-pill.baseline.active { border-style: solid; border-color: rgba(56, 189, 248, 0.55); background: rgba(56, 189, 248, 0.10); }
+  .run-pill-meta { font-family: var(--mono); font-size: 11px; color: var(--muted); font-weight: 500; }
+  .run-dot { width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; background: var(--muted); }
+  .run-dot.training   { background: var(--emerald); box-shadow: 0 0 8px rgba(52, 211, 153, 0.75); }
+  .run-dot.evaluating { background: var(--cyan);    box-shadow: 0 0 8px rgba(56, 189, 248, 0.75); }
+  .run-dot.complete   { background: var(--emerald); }
+  .run-dot.stopped    { background: var(--amber); }
+  .run-dot.error      { background: var(--rose); }
+  .run-dot.queued, .run-dot.idle { background: rgba(148, 163, 184, 0.45); }
+  tr.row-click { cursor: pointer; }
+  tr.row-click:hover { background: rgba(148, 163, 184, 0.06); }
+  tr.row-ref td { color: var(--muted); font-size: 12px; }
+
+  /* Combined Multi-Model Overlay Chart (Tab 1 Bottom) */
+  .overlay-bar {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 10px; margin-bottom: 12px;
+  }
+  .overlay-ctrl-group {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+  }
+  .overlay-leg {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 7px;
+    margin-bottom: 12px;
+  }
+  .overlay-leg-pill {
+    display: inline-flex; align-items: center; gap: 7px;
+    background: var(--surface-2); color: var(--text-2);
+    border: 1px solid var(--border-strong); border-radius: 999px;
+    padding: 4px 10px; cursor: pointer; font-size: 11.5px; font-weight: 600;
+    font-family: var(--mono); transition: opacity .15s, border-color .15s;
+  }
+  .overlay-leg-pill:hover { color: var(--text); border-color: rgba(148,163,184,.45); }
+  .overlay-leg-pill.off { opacity: 0.36; border-style: dashed; text-decoration: line-through; }
+  .overlay-swatch { display: inline-block; width: 16px; height: 0; border-top-width: 2.5px; border-top-style: solid; }
+  .overlay-swatch.dashed { border-top-width: 1.8px; border-top-style: dashed; }
+
+  @media (max-width: 900px) {
+    .grid-65-35 { grid-template-columns: 1fr; }
+    .compare-hero { grid-template-columns: 1fr; }
+    .lb-row { grid-template-columns: 165px 1fr 56px; gap: 10px; }
+  }
 </style>
 </head>
 <body>
 <header>
-  <div class="brand">
-    <div class="pulse"></div>
-    <div>
-      <h1>Latent Recurrent Transformer — Mission Control</h1>
-      <div class="sub">HyperDelta-RT (0 CoT, Strictly O(N), O(1) KV-Cache) &bull; Dashboard CPU-Only (0 MB GPU)</div>
-      <div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:5px">
-        <span id="hdr-remote-pill" class="badge b-vio">Remote Multi-GPU: polling...</span>
-        <span id="hdr-gpu-pill" class="badge b-info">Local GPU: polling...</span>
-        <span id="hdr-colab-pill" class="badge b-pass">Colab: Stopped (0 CU/hr)</span>
-      </div>
+  <div class="nav-inner">
+    <div class="brand">
+      <div class="dot-live"></div>
+      <span class="brand-title">HyperDelta-RT</span>
+      <span class="brand-sub">Mission Control &middot; 0 MB Local GPU</span>
     </div>
-  </div>
-  <div class="tabs">
-    <button id="btn-tab-fleet" class="tab-btn active" onclick="showTab('fleet', this)">1. Live Curves &amp; GPU Fleet</button>
-    <button id="btn-tab-scoreboard" class="tab-btn" onclick="showTab('scoreboard', this)">2. Public &amp; Controlled Leaderboards</button>
-    <button id="btn-tab-playground" class="tab-btn" onclick="showTab('playground', this)">3. Watch It Think Silently (0 CoT)</button>
-    <button id="btn-tab-figures" class="tab-btn" onclick="showTab('figures', this)">4. Publication Figures</button>
+    <nav class="tabs" aria-label="Dashboard sections">
+      <button id="btn-tab-live" class="tab-btn active" onclick="showTab('live', this)">Live Run</button>
+      <button id="btn-tab-babylm" class="tab-btn" onclick="showTab('babylm', this)">BabyLM 2026</button>
+      <button id="btn-tab-sudoku" class="tab-btn" onclick="showTab('sudoku', this)">Sudoku RSI</button>
+      <button id="btn-tab-lm125m" class="tab-btn" onclick="showTab('lm125m', this)">125M LM &amp; Triton</button>
+      <button id="btn-tab-archive" class="tab-btn" onclick="showTab('archive', this)">Figures &amp; Archive</button>
+    </nav>
   </div>
 </header>
 
 <main>
-  <!-- PANEL 1: LIVE GPU FLEET (ALL 3 MACHINES) + TRAINING CURVES -->
-  <section id="tab-fleet" class="panel active">
-    <div class="grid-4">
-      <div class="card" style="border-color:rgba(167,139,250,.55)">
-        <div id="kpi-remote-lbl" class="kpi-lbl">Remote Multi-GPU Node ($0/hr)</div>
-        <div id="kpi-remote-gpu" class="kpi-val" style="color:var(--violet);font-size:19px;margin-top:3px">...</div>
-        <div id="kpi-remote-sub" class="sub">polling remote SSH (5s)...</div>
+  <!-- =================================================================== -->
+  <!-- TAB 1: LIVE RUN (HARDWARE FLEET STRIP + ACTIVE BABYLM 2026 JOB)     -->
+  <!-- =================================================================== -->
+  <section id="tab-live" class="panel active">
+    <div id="fleet-strip" class="fleet-strip">
+      <div class="muted">Connecting to hardware telemetry...</div>
+    </div>
+
+    <div class="card">
+      <div class="card-head">
+        <div>
+          <h2 class="card-title">BabyLM Challenge 2026 &mdash; Strict-Small (10M Words)</h2>
+          <div id="live-blm-sub" class="card-sub">HyperDelta-RT v2.4 &middot; 32K Unigram &middot; AdaMuon + AdamW &middot; &le;100M Word Legal Cap</div>
+        </div>
+        <span id="live-blm-status" class="pill pill-idle">IDLE &mdash; WAITING FOR LAUNCH</span>
       </div>
-      <div class="card" style="border-color:rgba(52,211,153,.45)">
-        <div id="kpi-run-lbl" class="kpi-lbl">1.0B Chinchilla Head-to-Head (Done)</div>
-        <div id="kpi-sota-step" class="kpi-val" style="color:var(--emerald);font-size:21px;margin-top:3px">...</div>
-        <div id="kpi-sota-sub" class="sub">loading live curves...</div>
+
+      <div id="wave1-run-switcher" class="run-switcher"></div>
+
+      <div class="prog-meta">
+        <span class="muted">Words Exposed (Hard Legal Cap: <b style="color:var(--text)">100,000,000</b>)</span>
+        <span id="live-blm-words" class="mono" style="font-size:13px;font-weight:700">0 / 100,000,000 (0.0%)</span>
       </div>
-      <div class="card" style="border-color:rgba(56,189,248,.4)">
-        <div id="kpi-local-lbl" class="kpi-lbl">Local Workstation GPU (Dash = 0 MB)</div>
-        <div id="kpi-local-util" class="kpi-val" style="color:var(--cyan);font-size:21px;margin-top:3px">...</div>
-        <div id="kpi-local-lock" class="sub">polling nvidia-smi (5s)...</div>
+      <div class="prog-track"><div id="live-blm-bar" class="prog-fill" style="width:0%"></div></div>
+
+      <div class="inline-stats">
+        <div><div class="inline-stat-k">Host</div><div id="live-blm-host" class="inline-stat-v">&mdash;</div></div>
+        <div><div class="inline-stat-k">Epoch</div><div id="live-blm-epoch" class="inline-stat-v">0.00 / 10</div></div>
+        <div><div class="inline-stat-k">Step</div><div id="live-blm-step" class="inline-stat-v">&mdash;</div></div>
+        <div><div class="inline-stat-k">Throughput</div><div id="live-blm-speed" class="inline-stat-v">&mdash;</div></div>
+        <div><div class="inline-stat-k">Best Dev PPL</div><div id="live-blm-bestdev" class="inline-stat-v">&mdash;</div></div>
+        <div><div class="inline-stat-k">ETA</div><div id="live-blm-eta" class="inline-stat-v">&mdash;</div></div>
       </div>
+
+      <div id="live-glue-box" class="glue-box" style="display:none"></div>
+
+      <div class="chart-box">
+        <div class="chart-head">
+          <div id="live-blm-chart-leg" class="chart-legend"></div>
+          <div class="seg">
+            <button id="blm-mode-main" class="active" onclick="setBabyLMChartMode('main')">Train Loss &amp; Best-T Dev PPL</button>
+            <button id="blm-mode-depth" onclick="setBabyLMChartMode('depth')">Dev PPL by Depth (T=1..16)</button>
+          </div>
+        </div>
+        <div id="chart-babylm-live"></div>
+        <div id="tip-babylm-live" class="chart-tip"></div>
+      </div>
+    </div>
+
+    <details id="raw-logs-details" class="log-drawer" ontoggle="onToggleLogsDrawer(this)">
+      <summary>
+        <span id="live-log-title">Raw Training Log</span>
+        <span id="live-log-preview" class="muted mono" style="max-width:68%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">Collapsed &mdash; click to expand</span>
+      </summary>
+      <pre id="live-log-term" class="term">(Waiting for BabyLM 2026 training log...)</pre>
+    </details>
+
+    <div class="card">
+      <div class="card-head">
+        <div>
+          <h2 class="card-title">All Models Overlay &mdash; Validation PPL vs Words Exposed</h2>
+          <div id="overlay-sub" class="card-sub">Apples-to-apples Word PPL across v2.5, best v2.4, and Run #1 on fixed 100M-word timeline</div>
+        </div>
+        <span id="overlay-leader-pill" class="pill pill-ok">Loading...</span>
+      </div>
+
+      <div class="overlay-bar">
+        <div class="overlay-ctrl-group">
+          <div class="seg" aria-label="X-axis range">
+            <button id="ov-range-zoom" class="active" onclick="setOverlayRange('zoom')">Zoom (Ep 3&ndash;10)</button>
+            <button id="ov-range-full" onclick="setOverlayRange('full')">Full (Ep 1&ndash;10)</button>
+          </div>
+          <div class="seg" aria-label="Overlay metric">
+            <button id="ov-metric-word_ppl" class="active" onclick="setOverlayMetric('word_ppl')">Word PPL</button>
+            <button id="ov-metric-tok_ppl" onclick="setOverlayMetric('tok_ppl')">Token PPL</button>
+            <button id="ov-metric-train_loss" onclick="setOverlayMetric('train_loss')">Train Loss</button>
+          </div>
+        </div>
+        <div class="seg" aria-label="Run filter">
+          <button id="ov-filter-key" class="active" onclick="setOverlayFilter('key')">Wave 5 + Key Baselines</button>
+          <button id="ov-filter-all" onclick="setOverlayFilter('all')">All Runs</button>
+        </div>
+      </div>
+
+      <div id="overlay-legend" class="overlay-leg"></div>
+
+      <div class="chart-box" style="padding:14px 12px 10px">
+        <div id="chart-babylm-overlay"></div>
+        <div id="tip-babylm-overlay" class="chart-tip" style="min-width:215px"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- =================================================================== -->
+  <!-- TAB 2: BABYLM 2026 (OFFICIAL STRICT-SMALL LEADERBOARD TRACK)        -->
+  <!-- =================================================================== -->
+  <section id="tab-babylm" class="panel">
+    <div class="hero-4">
+      <div class="metric-tile">
+        <div id="blm-hero-nlp-lbl" class="metric-lbl">Best Wave 1 NLP Avg</div>
+        <div id="blm-hero-nlp" class="metric-val" style="color:var(--emerald)">Pending</div>
+        <div id="blm-hero-rank" class="metric-sub">Official Strict-Small (138 live entries)</div>
+      </div>
+      <div class="metric-tile">
+        <div class="metric-lbl">Best Silent Depth T*</div>
+        <div id="blm-hero-t" class="metric-val" style="color:var(--cyan)">&mdash;</div>
+        <div id="blm-hero-ppl" class="metric-sub">Selected strictly on BabyLM-dev</div>
+      </div>
+      <div class="metric-tile">
+        <div class="metric-lbl">Wave 1 Progress</div>
+        <div id="blm-hero-words" class="metric-val">0.0M / 100M</div>
+        <div id="blm-hero-cap" class="metric-sub">Legal Cap: &le;100M words (10 epochs)</div>
+      </div>
+      <div class="metric-tile">
+        <div class="metric-lbl">Reading (Human-Like)</div>
+        <div id="blm-hero-reading" class="metric-val" style="color:var(--violet)">Pending</div>
+        <div id="blm-hero-reading-sub" class="metric-sub">SPR &amp; RT delta % R&sup2;</div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-head">
+        <div>
+          <h2 class="card-title">Official BabyLM-Leaderboard-2026 (Strict-Small)</h2>
+          <div class="card-sub">Best Wave 1 Run vs live 138-entry standings (#1 Overall 54.99 &middot; #2 Pure Dense 53.68 &middot; #3 BabySteps 53.59)</div>
+        </div>
+        <span id="blm-lb-badge" class="pill pill-idle">Waiting for eval</span>
+      </div>
+      <div id="blm-lb-bars" class="lb-list"></div>
+    </div>
+
+    <div class="card">
+      <div class="card-head">
+        <div>
+          <h2 class="card-title">Wave 1 Side-by-Side Comparison (Run #1 vs w1_A&ndash;F)</h2>
+          <div class="card-sub">All 7 NLP tasks + Reading + Best Dev PPL (click any run row to inspect curves &amp; depth lift)</div>
+        </div>
+        <span id="blm-compare-badge" class="pill pill-idle">Loading runs...</span>
+      </div>
+      <div id="blm-compare-tbl" class="tbl-wrap"></div>
+    </div>
+
+    <div class="grid-65-35">
       <div class="card">
-        <div class="kpi-lbl">Colab Cloud (Stopped) &amp; Playground</div>
-        <div id="kpi-units" class="kpi-val" style="color:var(--emerald);font-size:19px;margin-top:3px">...</div>
-        <div id="kpi-pg-sub" class="sub">Playground warming up...</div>
+        <div class="card-head">
+          <div>
+            <h2 id="blm-tasks-title" class="card-title">7-Task Benchmark Breakdown + Reading</h2>
+            <div id="blm-tasks-sub" class="card-sub">Entity Tracking highlights our fast-weight Householder memory advantage</div>
+          </div>
+        </div>
+        <div id="blm-tasks-tbl" class="tbl-wrap"></div>
+        <div id="blm-glue-subtasks" style="margin-top:14px;display:none"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2 class="card-title">Silent Thinking Depth Lift</h2>
+            <div id="blm-depth-sub" class="card-sub">Test-time recurrence T = 1 &rarr; 16 (zero CoT)</div>
+          </div>
+        </div>
+        <div id="blm-depth-tbl" class="tbl-wrap"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- =================================================================== -->
+  <!-- TAB 3: SUDOKU RSI (COMPLETED LANDMARK — 91.50% OFFICIAL N=10,000)   -->
+  <!-- =================================================================== -->
+  <section id="tab-sudoku" class="panel">
+    <div class="card">
+      <div class="card-head">
+        <div>
+          <h2 class="card-title">Sudoku-Extreme 9&times;9 &mdash; Latent AlphaZero Self-Improvement</h2>
+          <div class="card-sub">7.20M HyperDelta-RT v2.3 &middot; Zero Chain-of-Thought &middot; Zero Extra Human Answers</div>
+        </div>
+        <span class="pill pill-ok">COMPLETED &middot; 91.50% AUDITED</span>
+      </div>
+      <div class="compare-hero">
+        <div class="compare-side">
+          <div class="metric-lbl">Before RSI (Strict 1,000 Labeled)</div>
+          <div class="compare-big" style="color:var(--text-2)">74.98%</div>
+          <div class="muted mono">7,498 / 10,000 &middot; 111.0 avg loops &middot; 824 GF</div>
+        </div>
+        <div class="compare-arrow">
+          <div style="font-size:20px;color:var(--emerald);font-weight:800">&rarr;</div>
+          <div class="pill pill-ok" style="margin-top:6px">+16.52 pp</div>
+          <div class="muted mono" style="margin-top:6px;font-size:11px">-38.4% loops<br/>1.62&times; fewer FLOPs</div>
+        </div>
+        <div class="compare-side after">
+          <div class="metric-lbl" style="color:var(--emerald)">After Round 6 RSI (0 Extra Human Labels)</div>
+          <div id="sud-after-big" class="compare-big" style="color:var(--emerald)">91.50%</div>
+          <div id="sud-after-sub" class="muted mono">9,150 / 10,000 &middot; 68.4 avg loops &middot; 508 GF</div>
+        </div>
+      </div>
+      <div class="muted" style="margin-top:14px;font-size:12px">
+        Honest regime disclosure: TRM 7M (87.4%) uses strict 1k labeled puzzles across all 422k test rows. Our strict 1k score is 74.98% (N=10k), and our Latent AlphaZero Bounded RSI score is 91.50% (1k labeled + 23,948 27-unit-verified zero-label puzzles during training, zero rules at test time).
       </div>
     </div>
 
-    <!-- UNIFIED 3-MACHINE LIVE GPU FLEET HARDWARE TELEMETRY PANEL (FULL PARITY ACROSS ALL 3 GPU SERVERS!) -->
-    <div id="gpu-fleet-panel" class="grid-3">
-      <div id="fleet-remote-card" class="card" style="border-color:rgba(167,139,250,.6)">
-        <h2>
-          <span id="fleet-remote-title">&#9889; Remote Multi-GPU Server</span>
-          <span id="fleet-remote-badge" class="badge b-vio">POLLING 5s</span>
-        </h2>
-        <div id="fleet-remote-agg" class="live-stat-strip" style="margin-bottom:6px"></div>
-        <div id="fleet-remote-gpus" class="gpu-unit-grid"></div>
-        <div id="fleet-remote-spark" class="spark-box" style="display:none"></div>
-        <div id="fleet-remote-job" style="margin-top:8px"></div>
-      </div>
-
-      <div id="fleet-local-card" class="card" style="border-color:rgba(56,189,248,.52)">
-        <h2>
-          <span id="fleet-local-title">&#128187; Local Workstation GPU</span>
-          <span id="fleet-local-badge" class="badge b-info">LIVE 5s</span>
-        </h2>
-        <div id="fleet-local-agg" class="live-stat-strip" style="margin-bottom:6px"></div>
-        <div id="fleet-local-gpus" class="gpu-unit-grid"></div>
-        <div id="fleet-local-spark" class="spark-box" style="display:none"></div>
-        <div id="fleet-local-job" style="margin-top:8px"></div>
-      </div>
-
-      <div id="fleet-colab-card" class="card" style="border-color:rgba(52,211,153,.52)">
-        <h2>
-          <span id="fleet-colab-title">&#9729;&#65039; Colab Cloud GPU (Blackwell 96 GB)</span>
-          <span id="fleet-colab-badge" class="badge b-pass">0 ACTIVE &middot; 0 CU/hr</span>
-        </h2>
-        <div id="fleet-colab-agg" class="live-stat-strip" style="margin-bottom:6px"></div>
-        <div id="fleet-colab-body" class="sub" style="line-height:1.65;font-size:12px"></div>
-      </div>
-    </div>
-
-    <!-- PROMINENT LIVE LATENT ALPHAZERO BOUNDED RSI GRAPHS (TRACK 2 — LOCAL GPU -> REMOTE MULTI-GPU!) -->
-    <div class="card" style="margin-bottom:18px;border-color:rgba(52,211,153,.62)">
-      <h2>
-        <span>&#129504; LIVE Self-Improvement: Watching OUR Model Get Smarter On Its Own (0 Extra Human Answers &mdash; Local &rarr; Remote Multi-GPU)</span>
-        <span><span id="rsi-live-badge" class="badge b-pass">POLLING 5s</span> <span id="rsi-curves-ts" class="sub" style="margin-left:6px"></span></span>
-      </h2>
-      <div id="rsi-summary-pills" class="live-stat-strip" style="margin-bottom:10px"></div>
-      <div id="rsi-progress-box" style="margin-bottom:12px"></div>
-      <div class="grid-2">
-        <div class="chart-wrap">
-          <div class="chart-head">
-            <b style="font-size:13px;color:var(--emerald)">1. Our Model Getting Smarter Each Self-Play Round (Before &rarr; After)</b>
-            <div class="chart-legend">
-              <span class="leg-item"><span class="leg-dot" style="background:#34d399"></span><b>OURS — Deep Thinking (256 loops)</b></span>
-              <span class="leg-item"><span class="leg-dot" style="background:#38bdf8"></span><b>OURS — Fast Thinking (32 loops)</b></span>
-              <span class="leg-item"><span class="leg-dot" style="background:#fbbf24"></span>Other Paper: HRM</span>
-              <span class="leg-item"><span class="leg-dot" style="background:#94a3b8"></span>Other Paper: TRM #1</span>
-            </div>
+    <div class="grid-2">
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2 class="card-title">Round 0 &rarr; 6 Self-Improvement Curve</h2>
+            <div class="card-sub">Canonical held-out N=2,000 (Fast 32 loops vs Deep 256 loops)</div>
+          </div>
+        </div>
+        <div class="chart-box">
+          <div class="chart-legend" style="margin-bottom:8px">
+            <span class="leg-item"><span class="leg-dot" style="background:#34d399"></span>OURS Deep (256 loops)</span>
+            <span class="leg-item"><span class="leg-dot" style="background:#38bdf8"></span>OURS Fast (32 loops)</span>
+            <span class="leg-item"><span class="leg-dot" style="background:#fbbf24"></span>HRM 27M (55.0%)</span>
+            <span class="leg-item"><span class="leg-dot" style="background:#94a3b8"></span>TRM 7M (87.4%)</span>
           </div>
           <div id="chart-rsi-traj"></div>
           <div id="tip-rsi-traj" class="chart-tip"></div>
         </div>
-        <div class="chart-wrap">
-          <div class="chart-head">
-            <b id="rsi-c2-title" style="font-size:13px;color:var(--cyan)">2. Our Model: Before RSI vs. After RSI (By Thinking Loops)</b>
-            <div style="display:flex;align-items:center;gap:6px">
-              <button id="rsi-c2-cmp-btn" class="evo-pill active" style="padding:3px 10px;font-size:11px" onclick="setRsiChart2Mode('compare')">Before vs. After</button>
-              <button id="rsi-c2-loss-btn" class="evo-pill" style="padding:3px 10px;font-size:11px" onclick="setRsiChart2Mode('loss')">Live Training Loss</button>
-            </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2 class="card-title">Before vs. After by Thinking Budget</h2>
+            <div class="card-sub">Held-out accuracy scaling from 32 loops to K=16 adaptive halting</div>
           </div>
-          <div id="rsi-c2-legend" class="chart-legend" style="margin-bottom:4px"></div>
-          <div id="chart-rsi-distill"></div>
-          <div id="tip-rsi-distill" class="chart-tip"></div>
+        </div>
+        <div class="chart-box">
+          <div id="rsi-cmp-leg" class="chart-legend" style="margin-bottom:8px"></div>
+          <div id="chart-rsi-cmp"></div>
+          <div id="tip-rsi-cmp" class="chart-tip"></div>
         </div>
       </div>
     </div>
 
-    <!-- LIVE HYPERDELTA-125M (1.0B CHINCHILLA, TRITON H-DELTASCAN) CURVES -->
-    <div class="card" style="margin-bottom:18px;border-color:rgba(167,139,250,.55)">
-      <h2>
-        <span>&#128640; LIVE <code>HyperDelta-125M</code> (1.0B Chinchilla, GPT-2 BPE 50K, Fused Triton <code>H-DeltaScan</code> — Blackwell 96 GB)</span>
-        <span><span id="c125-live-badge" class="badge b-vio">STREAMING 5s</span> <span id="c125-ts" class="sub" style="margin-left:6px"></span></span>
-      </h2>
-      <div id="c125-curve-strip" class="live-stat-strip">
-        <span class="badge b-vio">LAUNCHING ON BLACKWELL 96 GB</span>
-        <span class="sub">Pulling <code>/content/lrt/results/hyperdelta_125m/*progress.jsonl</code> live (auto-populates on step 1; matched <code>GPT-2 125M</code> auto-overlays on Run 2!)</span>
+    <div class="grid-2">
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2 class="card-title">Official N=10,000 Strata &amp; Compute Budget</h2>
+            <div class="card-sub">Pure unsupervised adaptive halting (zero rules at test time)</div>
+          </div>
+        </div>
+        <div id="sud-strata-tbl" class="tbl-wrap"></div>
       </div>
-      <div class="grid-2">
-        <div class="chart-wrap">
+
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2 class="card-title">Figure 8 &mdash; Latent AlphaZero RSI</h2>
+            <div class="card-sub">Click figure to enlarge (300 DPI)</div>
+          </div>
+        </div>
+        <div class="fig-embed">
+          <img src="/figures/fig8_latent_alphazero_rsi.png" alt="Figure 8: Latent AlphaZero Bounded RSI" onclick="zoomImg(this.src)" />
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- =================================================================== -->
+  <!-- TAB 4: 125M LM & TRITON (COMPLETED LANDMARK — 1.0B LM + 64K KERNEL) -->
+  <!-- =================================================================== -->
+  <section id="tab-lm125m" class="panel">
+    <div class="hero-4">
+      <div class="metric-tile">
+        <div class="metric-lbl">8K OOD Extrapolation</div>
+        <div class="metric-val" style="color:var(--emerald)">29.36 PPL</div>
+        <div class="metric-sub">vs GPT-2 114.93 (3.91&times; better)</div>
+      </div>
+      <div class="metric-tile">
+        <div class="metric-lbl">1.0B Validation Wins</div>
+        <div class="metric-val" style="color:var(--cyan)">20 / 20</div>
+        <div class="metric-sub">Every checkpoint beats GPT-2-125M</div>
+      </div>
+      <div class="metric-tile">
+        <div class="metric-lbl">lm-eval Silent Crossover</div>
+        <div class="metric-val" style="color:var(--emerald)">39.2 &rarr; 40.9%</div>
+        <div class="metric-sub">T=1 &rarr; T=16 vs GPT-2 40.12% (0 CoT)</div>
+      </div>
+      <div class="metric-tile">
+        <div class="metric-lbl">64K Fused Triton Kernel</div>
+        <div class="metric-val" style="color:var(--violet)">3.30&times; FA2</div>
+        <div class="metric-sub">456&ndash;463 MiB flat O(1) decode VRAM</div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-head">
+        <div>
+          <h2 class="card-title">Completed 1.0B Chinchilla Head-to-Head &amp; 64K Triton Kernel</h2>
+          <div class="card-sub">Iso-token 1.0B FineWeb-Edu (HyperDelta-125M vs matched 12L GPT-2-125M)</div>
+        </div>
+        <span class="pill pill-ok">COMPLETED &middot; AUDITED</span>
+      </div>
+
+      <div class="grid-2" style="margin-bottom:22px">
+        <div class="chart-box">
           <div class="chart-head">
-            <b style="font-size:13px;color:var(--violet)">A. 125M Chinchilla — Train &amp; Val Loss (&darr;) vs. Tokens (M)</b>
+            <span class="section-lbl" style="margin:0">Completed 1.0B Curves &mdash; Validation Loss (&darr;)</span>
             <div class="chart-legend">
-              <span class="leg-item"><span class="leg-dot" style="background:#38bdf8"></span>HD-125M Train</span>
-              <span class="leg-item"><span class="leg-dot" style="background:#34d399"></span>HD-125M Val</span>
-              <span class="leg-item"><span class="leg-dot" style="background:#fbbf24"></span>GPT-2 125M Val</span>
+              <span class="leg-item"><span class="leg-dot" style="background:#34d399"></span>HD-125M</span>
+              <span class="leg-item"><span class="leg-dot" style="background:#fbbf24"></span>GPT-2-125M</span>
             </div>
           </div>
           <div id="chart-c125-loss"></div>
           <div id="tip-c125-loss" class="chart-tip"></div>
         </div>
-        <div class="chart-wrap">
+        <div class="chart-box">
           <div class="chart-head">
-            <b style="font-size:13px;color:var(--emerald)">B. 125M Chinchilla — Val Perplexity (&darr;) vs. Tokens (M)</b>
+            <span class="section-lbl" style="margin:0">Completed 1.0B Curves &mdash; Validation Perplexity (&darr;)</span>
             <div class="chart-legend">
-              <span class="leg-item"><span class="leg-dot" style="background:#34d399"></span>HyperDelta-125M PPL</span>
-              <span class="leg-item"><span class="leg-dot" style="background:#fbbf24"></span>GPT-2 125M PPL</span>
+              <span class="leg-item"><span class="leg-dot" style="background:#34d399"></span>HD-125M</span>
+              <span class="leg-item"><span class="leg-dot" style="background:#fbbf24"></span>GPT-2-125M</span>
             </div>
           </div>
           <div id="chart-c125-ppl"></div>
           <div id="tip-c125-ppl" class="chart-tip"></div>
         </div>
       </div>
+
+      <div class="section-lbl">Zero-Shot 2K &rarr; 8K Extrapolation &amp; Official EleutherAI lm-eval (T = 1 &rarr; 16)</div>
+      <div id="lm125-h2h-tbl" class="tbl-wrap" style="margin-bottom:22px"></div>
+
+      <div class="section-lbl">Fused Triton H-DeltaScan vs. FlashAttention-2 (1K &rarr; 64K, 0 OOM)</div>
+      <div id="lm125-triton-tbl" class="tbl-wrap"></div>
     </div>
 
-    <!-- BRAIN EVOLUTION: LIVE SENTENCE COMPLETIONS ACROSS TRAINING INTERVALS -->
-    <div class="card" style="margin-bottom:18px;border-color:rgba(56,189,248,.5)">
-      <h2>
-        <span>&#129504; Brain Evolution — Live Sentence Completions Across Training Intervals (<code>52M &rarr; 1.0B</code> tok)</span>
-        <span><span id="evo-badge" class="badge b-vio">WAITING FOR STEP 100 (52M tok)</span> <span id="evo-ts" class="sub" style="margin-left:6px"></span></span>
-      </h2>
-      <div class="ctrl-row" style="margin-top:4px;margin-bottom:10px">
-        <button id="evo-mode-all" class="evo-pill active" onclick="setEvoMode('interval')">All 10 Concepts at Interval</button>
-        <button id="evo-mode-cmp" class="evo-pill" onclick="setEvoMode('compare')">Compare Single Concept Across Intervals</button>
+    <div class="card">
+      <div class="card-head">
+        <div>
+          <h2 class="card-title">Brain Evolution Viewer (52M &rarr; 1.0B Tokens) &amp; Figure 7</h2>
+          <div class="card-sub">Inspect real sentence completions across training checkpoints</div>
+        </div>
+        <span id="evo-badge" class="pill pill-info">Loading...</span>
+      </div>
+      <div class="ctrl-row">
+        <div class="seg">
+          <button id="evo-mode-all" class="active" onclick="setEvoMode('interval')">All 10 Concepts</button>
+          <button id="evo-mode-cmp" onclick="setEvoMode('compare')">Single Concept Timeline</button>
+        </div>
         <span id="evo-model-wrap" style="display:inline-flex;align-items:center;gap:6px">
-          <label class="sub"><b>Model:</b></label>
-          <select id="evo-model-sel" onchange="renderEvolution()" style="padding:5px 9px;font-size:12px"><option value="all">All Models</option></select>
+          <span class="muted">Model:</span>
+          <select id="evo-model-sel" onchange="renderEvolution()"><option value="all">All Models</option></select>
         </span>
         <span id="evo-cat-wrap" style="display:none;align-items:center;gap:6px">
-          <label class="sub"><b>Concept:</b></label>
-          <select id="evo-cat-sel" onchange="renderEvolution()" style="padding:5px 9px;font-size:12px"></select>
+          <span class="muted">Concept:</span>
+          <select id="evo-cat-sel" onchange="renderEvolution()"></select>
         </span>
       </div>
-      <div id="evo-pills" class="live-stat-strip" style="margin-bottom:10px"></div>
-      <div id="evo-body">
-        <div style="background:rgba(167,139,250,.09);border:1px dashed rgba(167,139,250,.45);border-radius:10px;padding:12px 14px;font-size:12.5px;line-height:1.7">
-          <span class="badge b-vio" style="margin-right:6px">LIVE CPU WATCHER</span>
-          Waiting for the first <code>HyperDelta-125M</code> checkpoint snapshot at <b>step 100 (~52M tokens)</b> from Blackwell's idle CPU cores (<b>0 MB GPU VRAM, 0% slowdown</b> to training)!<br/>
-          <div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:8px">
-            <span class="badge b-info">Quantum Physics</span><span class="badge b-info">Molecular Biology</span><span class="badge b-info">CS / Algorithms</span><span class="badge b-info">Math / Proof</span><span class="badge b-info">Astrophysics</span><span class="badge b-info">Neuroscience</span><span class="badge b-info">Economics</span><span class="badge b-info">History</span><span class="badge b-info">Logic / Deduction</span><span class="badge b-info">Python Code</span>
-          </div>
-        </div>
+      <div id="evo-pills" class="evo-pills"></div>
+      <div id="evo-body" style="margin-bottom:20px"></div>
+
+      <div class="section-lbl">Figure 7 &mdash; 125M Chinchilla &amp; 64K Triton Breakthrough (Click to Enlarge)</div>
+      <div class="fig-embed">
+        <img src="/figures/fig7_path_a_paradigm_breakthrough.png" alt="Figure 7: 125M Chinchilla and Triton 64K" onclick="zoomImg(this.src)" />
       </div>
     </div>
-
-    <!-- LIVE INTERACTIVE TRAINING CURVES (CHARTS 1 & 2) -->
-    <div class="card" style="margin-bottom:18px;border-color:rgba(52,211,153,.52)">
-      <h2>
-        <span>&#128200; Audited Record Curves — <code>sapientinc/sudoku-extreme</code> 7.2M (<b>74.98% N=10k / 73.55% N=2k</b> — Phase 1 RTX 4080 &rarr; Phase 2 Blackwell 96 GB)</span>
-        <span><span id="curves-live-badge" class="badge b-pass">74.98% AUDITED</span> <span id="curves-ts" class="sub" style="margin-left:6px"></span></span>
-      </h2>
-      <div id="live-curve-strip" class="live-stat-strip">
-        <span class="sub">Loading stitched Phase 1 (0&rarr;36k) + LIVE Phase 2 (36k&rarr;96k) training curves...</span>
-      </div>
-      <div class="grid-2">
-        <div class="chart-wrap">
-          <div class="chart-head">
-            <b style="font-size:13px;color:var(--cyan)">1. Train Loss vs. Val Loss (&darr;)</b>
-            <div class="chart-legend">
-              <span class="leg-item"><span class="leg-dot" style="background:#38bdf8"></span>Train Loss</span>
-              <span class="leg-item"><span class="leg-dot" style="background:#34d399"></span>Val Loss</span>
-              <span class="leg-item"><span class="leg-dot" style="background:#a78bfa"></span>Blackwell Resume (36k)</span>
-            </div>
-          </div>
-          <div id="chart-sudoku-loss"></div>
-          <div id="tip-sudoku-loss" class="chart-tip"></div>
-        </div>
-        <div class="chart-wrap">
-          <div class="chart-head">
-            <b style="font-size:13px;color:var(--emerald)">2. Val Exact Match % &amp; Token Acc % vs. SOTA Targets (&uarr;)</b>
-            <div class="chart-legend">
-              <span class="leg-item"><span class="leg-dot" style="background:#34d399"></span>Val Exact Match %</span>
-              <span class="leg-item"><span class="leg-dot" style="background:#38bdf8"></span>Val Token Acc %</span>
-              <span class="leg-item"><span class="leg-dot" style="background:#fbbf24"></span>HRM 55%</span>
-              <span class="leg-item"><span class="leg-dot" style="background:#22d3ee"></span>36k Peak 62.5%</span>
-              <span class="leg-item"><span class="leg-dot" style="background:#10b981"></span>TRM 87.4%</span>
-            </div>
-          </div>
-          <div id="chart-sudoku-acc"></div>
-          <div id="tip-sudoku-acc" class="chart-tip"></div>
-        </div>
-      </div>
-    </div>
-
-    <!-- INTERACTIVE RUN CURVES EXPLORER (CHART 3) -->
-    <div class="card" style="margin-bottom:18px;border-color:rgba(56,189,248,.42)">
-      <h2>
-        <span>&#128202; 3. Interactive Run Curves Explorer (50M &amp; 125M FineWeb-Edu, Reasoning Benchmarks, 3M Domains, Chomsky)</span>
-        <span class="badge b-info">Hover any point for exact metrics</span>
-      </h2>
-      <div class="ctrl-row" style="margin-top:4px;margin-bottom:10px">
-        <label class="sub"><b>Dataset / Run Group:</b></label>
-        <select id="curve-exp-sel" onchange="renderExplorerCurve()" style="min-width:340px;max-width:100%"></select>
-        <div id="curve-exp-legend" class="chart-legend"></div>
-      </div>
-      <div class="chart-wrap">
-        <div id="chart-explorer"></div>
-        <div id="tip-explorer" class="chart-tip"></div>
-      </div>
-    </div>
-
-    <!-- COLLAPSIBLE RAW HARDWARE TELEMETRY & STREAMING LOGS (IN-PLACE SCROLL-SAFE UPDATES) -->
-    <details id="raw-logs-details" class="log-drawer" ontoggle="onToggleLogsDrawer(this)">
-      <summary>
-        <span>&#128187; Raw Terminal Logs &amp; Recent File Writes (Click to Expand / Collapse &mdash; Live GPU Cards &amp; Graphs Above!)</span>
-        <span style="display:flex;flex-wrap:wrap;gap:6px;align-items:center">
-          <span id="drawer-remote-pill" class="badge b-vio">Remote Multi-GPU: polling...</span>
-          <span id="drawer-rtx-pill" class="badge b-info">Local GPU: polling...</span>
-          <span id="drawer-colab-pill" class="badge b-pass">Colab: Stopped (0 CU/hr)</span>
-          <span class="sub" style="font-size:11px">&#9662; toggle terminal</span>
-        </span>
-      </summary>
-      <div class="card" style="margin-top:14px;margin-bottom:14px;border-color:rgba(167,139,250,.55)">
-        <h2>
-          <span id="remote-card-title">&#9889; Remote Multi-GPU Server &mdash; Live Telemetry &amp; RSI Log</span>
-          <span id="remote-state-badge" class="badge b-vio">SSH 5s POLL</span>
-        </h2>
-        <div id="remote-hw-bar" style="display:flex;flex-wrap:wrap;gap:14px;align-items:center;margin-bottom:8px" class="sub"></div>
-        <div id="remote-latest-line" style="margin-bottom:8px"></div>
-        <pre id="remote-log-term" class="term" style="max-height:240px;margin:0">(Waiting for remote RSI log...)</pre>
-      </div>
-      <div class="grid-2">
-        <div class="card" style="border-color:rgba(56,189,248,.45)">
-          <h2>
-            <span id="local-card-title">&#128187; Local Workstation GPU &mdash; Telemetry &amp; Live Log</span>
-            <span id="local-lock-badge" class="badge b-info">LIVE 5s</span>
-          </h2>
-          <div id="local-hw-bar" style="display:flex;flex-wrap:wrap;gap:14px;align-items:center;margin-bottom:8px" class="sub"></div>
-          <div id="local-latest-line" style="margin-bottom:8px"></div>
-          <pre id="local-log-term" class="term" style="max-height:240px;margin:0">(Waiting for local training logs...)</pre>
-          <div id="local-recent-files" style="margin-top:10px"></div>
-        </div>
-        <div class="card" style="border-color:rgba(52,211,153,.45)">
-          <h2>
-            <span id="colab-card-title">&#9989; Colab Blackwell: Completed &amp; Stopped (0 CU/hr)</span>
-            <span id="colab-state-badge" class="badge b-pass">0 ACTIVE CLOUD GPUS</span>
-          </h2>
-          <div id="colab-card-summary" class="sub" style="line-height:1.75;margin-bottom:8px"></div>
-          <pre id="colab-log-term" class="term" style="max-height:240px;margin:0">Active assignments: 0 (0.00 CU/hr)</pre>
-        </div>
-      </div>
-    </details>
   </section>
 
-  <!-- PANEL 2: SCOREBOARD & 5-PILLAR -->
-  <section id="tab-scoreboard" class="panel">
-    <div id="pipeline-box" class="grid-4"></div>
-
-    <div class="card" style="margin-bottom:18px;border-color:rgba(56,189,248,.48)">
-      <h2>
-        <span>&#127942; 4 Public External Leaderboards (Published Paper Scores vs. HyperDelta-RT v2.3 Live)</span>
-        <span class="badge b-vio">Auto-Syncs 5s: reasoning_benchmarks/ &amp; public_sota/</span>
-      </h2>
-      <div class="sub" style="margin-bottom:12px">
-        Citation-verified external benchmarks clearly tagged <code>Published Ref</code>:
-        (1) <b>Sudoku-Extreme 9×9</b> &amp; (2) <b>Maze 30×30</b> (Wang et al. 2025 HRM / Jolicoeur-Martineau 2025 TRM),
-        (3) <b>DeepMind Chomsky Hierarchy OOD N=41..500</b> (Delétang et al. ICLR 2023), and
-        (4) <b>Stanford Zoology MQAR</b> (Arora et al. ICLR 2024 / DeltaNet).
-        Live <code>HyperDelta-RT v2.3</code> (including separate <code>13M</code> &amp; <code>7M 2D-Scan+EMA</code> rows) auto-rank here in real time!
-      </div>
-      <div id="sb-public" class="grid-2" style="margin-bottom:16px"></div>
-
-      <!-- TRACK 2: LATENT ALPHAZERO BOUNDED RSI (ROUND 0 -> 3) TRACKER -->
-      <div id="sb-rsi-box" style="background:var(--card2);border:1px solid rgba(167,139,250,.55);border-radius:11px;padding:13px 15px;margin-bottom:16px;overflow-x:auto"></div>
-
-      <div id="sb-public-sota" class="grid-2"></div>
-    </div>
-
-    <!-- HEAD-TO-HEAD 1.0B CHINCHILLA: HYPERDELTA-125M VS MATCHED 12L GPT-2-125M (LM-EVAL + 2K->8K) -->
-    <div id="sb-chinchilla-h2h-card" class="card" style="margin-bottom:18px;border-color:rgba(167,139,250,.58);display:none">
-      <h2>
-        <span>&#127942; Audited Head-to-Head <code>1.0B</code> Iso-Token: <code>HyperDelta-125M</code> vs. Matched <code>12L GPT-2-125M</code> (Official <code>lm-eval</code> &amp; <code>2K&rarr;8K</code>)</span>
-        <span class="badge b-pass">0 VIOLATIONS &middot; 20/20 VAL WINS &middot; ZERO CoT</span>
-      </h2>
-      <div id="sb-chinchilla-h2h"></div>
-    </div>
-
-    <!-- FUSED TRITON H-DELTASCAN VS FLASHATTENTION-2 (1K -> 64K) SHOWDOWN -->
-    <div id="sb-triton-card" class="card" style="margin-bottom:18px;border-color:rgba(52,211,153,.55);display:none">
-      <h2>
-        <span>&#9889; Audited Custom Fused Triton <code>H-DeltaScan</code> vs. FlashAttention-2 (<code>1K &rarr; 64K</code> on Blackwell 96 GB &mdash; 0 OOM!)</span>
-        <span id="sb-triton-badge" class="badge b-pass">3.30&times; FA2 @ 64K &middot; 456&ndash;463 MiB O(1) DECODE &middot; 5/5 PARITY</span>
-      </h2>
-      <div id="sb-triton-bench"></div>
-    </div>
-
-    <div id="pillars-box" class="pillars-row"></div>
-
-    <div class="card" style="margin-bottom:18px">
-      <h2>
-        <span>&#9989; Controlled 3m S=3 Head-to-Head Leaderboards (All 5 Domains — Live JSONL)</span>
-        <span><span class="badge b-pass">DONE (S=3 Canonical)</span> <span id="sb-ts" class="sub" style="margin-left:8px"></span></span>
-      </h2>
-      <div class="sub" style="margin-bottom:10px">Apples-to-apples controlled evaluation: our 3.27M <code>HyperDelta-RT</code> vs <code>Huginn</code>, <code>DualStream (HRM/TRM)</code>, <code>Std-10L (8.03M)</code>, <code>Std-4L (3.21M)</code>, and <code>Std-CoT</code> across identical splits &amp; LR budgets.</div>
-      <div id="sb-3m" class="grid-2" style="margin-top:10px"></div>
-    </div>
-    <div class="grid-2" style="margin-bottom:18px">
-      <div class="card">
-        <h2><span>13m Scale-Up Proof (<code>results/scale13m/</code>)</span><span class="badge b-pass">DONE — 4× Scale</span></h2>
-        <div id="sb-13m"></div>
-      </div>
-      <div class="card" style="border-color:rgba(52,211,153,.45)">
-        <h2><span>&#128640; Frontier 50M &amp; 125M GPT-2 Small FineWeb-Edu (<code>results/frontier/</code>)</span><span class="badge b-pass">DONE — AUDITED</span></h2>
-        <div class="sub" style="margin-bottom:8px">Real-Web long-context extrapolation (<code>ID-1024 &rarr; 2048 &rarr; 4096 OOD</code>) with strictly flat <code>O(1)</code> KV-Cache in <code>N</code> (`K=1 / K=2` streaming `bf16` MiB at `T=8` vs `Std-12L` at `4K / 16K`).</div>
-        <div id="sb-frontier"></div>
-      </div>
-    </div>
+  <!-- =================================================================== -->
+  <!-- TAB 5: FIGURES & ARCHIVE (GALLERY + SINGLE AUDITED ARCHIVE TABLE)   -->
+  <!-- =================================================================== -->
+  <section id="tab-archive" class="panel">
     <div class="card">
-      <h2><span>Pillar 5 Mechanistic Proofs (Causal Division of Labor &amp; Adaptive Compute)</span><span id="p5-flagship" class="badge b-pass"></span></h2>
-      <div id="p5-grid" class="grid-2" style="margin-top:10px"></div>
-    </div>
-  </section>
-
-  <!-- PANEL 3: WATCH IT THINK SILENTLY -->
-  <section id="tab-playground" class="panel">
-    <div class="grid-2" style="margin-bottom:18px">
-      <!-- 3A: 6x6 Hard Sudoku -->
-      <div class="card">
-        <h2><span>Hard 6×6 Sudoku — Silent Latent Backtracking (0 CoT)</span><span class="badge b-pass">K=4 Worlds</span></h2>
-        <div class="sub">Real held-out <code>ood_hard</code> puzzles (&ge;2–4 MRV backtracks, 0% chance for standard 4L Transformer). Scrub <b>T</b> to watch wrong cells silently flip green!</div>
-        <div class="ctrl-row">
-          <label class="sub">Puzzle:</label>
-          <select id="sud-sel" onchange="renderSudoku()"></select>
-          <label class="sub">Steps <b>T</b>:</label>
-          <input id="sud-slider" type="range" min="0" max="5" step="1" value="0" oninput="renderSudoku()" />
-          <span id="sud-t-lbl" class="badge b-info">T=1</span>
-          <button class="mini" onclick="playSudoku()">&#9654; Play</button>
+      <div class="card-head">
+        <div>
+          <h2 class="card-title">Publication Figures (300 DPI)</h2>
+          <div class="card-sub">Click any figure to inspect full resolution</div>
         </div>
-        <div style="display:flex;flex-wrap:wrap;gap:18px;align-items:flex-start">
-          <div id="sud-grid" class="sud-grid"></div>
-          <div id="sud-meta" style="flex:1;min-width:170px"></div>
-        </div>
+        <span id="fig-count-pill" class="pill pill-idle">Loading...</span>
       </div>
-
-      <!-- 3B: 11x11 Braided Maze -->
-      <div class="card">
-        <h2><span>11×11 Braided Cyclic Maze — Silent Shortest-Path Relaxation</span><span class="badge b-info">K=2 Worlds</span></h2>
-        <div class="sub">OOD-Med cyclic mazes (12–16 hops with longer alternate cycles). Emerald = true path predicted, Rose = false branch, Dashed = not yet discovered.</div>
-        <div class="ctrl-row">
-          <label class="sub">Maze:</label>
-          <select id="mz-sel" onchange="renderMaze()"></select>
-          <label class="sub">Steps <b>T</b>:</label>
-          <input id="mz-slider" type="range" min="0" max="5" step="1" value="0" oninput="renderMaze()" />
-          <span id="mz-t-lbl" class="badge b-info">T=1</span>
-          <button class="mini" onclick="playMaze()">&#9654; Play</button>
-        </div>
-        <div style="display:flex;flex-wrap:wrap;gap:18px;align-items:flex-start">
-          <div id="mz-grid" class="mz-grid"></div>
-          <div id="mz-meta" style="flex:1;min-width:160px"></div>
-        </div>
-      </div>
+      <div id="fig-grid" class="fig-gallery"></div>
     </div>
 
-    <div class="grid-2">
-      <!-- 3C: Live 2..64-Digit Carry Math -->
-      <div class="card">
-        <h2><span>Live 2..64-Digit Zero-CoT Calculator (Trained ONLY on 2..4 Digits!)</span><span class="badge b-vio">Up to 16× Length</span></h2>
-        <div class="sub">Type any two integers up to 64 digits. Runs saved <code>HyperDelta-RT v2.2</code> live on CPU with <b>ZERO Chain-of-Thought tokens</b>!</div>
-        <div class="ctrl-row">
-          <button class="mini" onclick="presetCarry('4')">4d ID</button>
-          <button class="mini" onclick="presetCarry('8')">8d Ripple</button>
-          <button class="mini" onclick="presetCarry('32')">32d (8× OOD)</button>
-          <button class="mini" onclick="presetCarry('64')">64d (16× OOD!)</button>
-          <label class="sub">T:</label>
-          <select id="carry-t"><option value="4">4</option><option value="8" selected>8</option><option value="16">16</option></select>
-        </div>
-        <div style="display:flex;flex-direction:column;gap:8px;margin-bottom:10px">
-          <input id="carry-a" type="text" value="99999999999999999999999999999999" placeholder="Number A (up to 64 digits)" />
-          <input id="carry-b" type="text" value="12345678901234567890123456789012" placeholder="Number B (up to 64 digits)" />
-          <div><button class="action" onclick="solveCarry()">Solve Silently (0 CoT)</button></div>
-        </div>
-        <div id="carry-out" class="carry-box"><span class="sub">Click "Solve Silently (0 CoT)" to run live CPU inference...</span></div>
-      </div>
-
-      <!-- 3D: Live TinyStories LM -->
-      <div class="card">
-        <h2><span>Live TinyStories Latent Generator (11.12 ID / 10.66 OOD-512 PPL)</span><span class="badge b-pass">O(1) KV-Cache</span></h2>
-        <div class="sub">Runs saved 3.27M <code>HyperDelta-RT v2.2</code> live on CPU (parallel-world Bayesian mixture, <code>tau=0.25</code>).</div>
-        <div class="ctrl-row">
-          <button class="mini" onclick="presetLM('Once upon a time, a little robot named Tim wanted to see the stars.')">Robot</button>
-          <button class="mini" onclick="presetLM('Lily found a shiny blue key under the big oak tree.')">Blue Key</button>
-          <button class="mini" onclick="presetLM('One sunny morning, Ben and his dog Max went to the park.')">Park</button>
-          <label class="sub">T:</label>
-          <select id="lm-t"><option value="4" selected>4</option><option value="8">8</option></select>
-          <label class="sub">K:</label>
-          <select id="lm-k"><option value="1">1</option><option value="2" selected>2</option></select>
-          <label class="sub">Tokens:</label>
-          <select id="lm-n"><option value="32">32</option><option value="48" selected>48</option><option value="64">64</option></select>
-          <label class="sub">Temp:</label>
-          <select id="lm-temp"><option value="0.0">0.0 (Greedy)</option><option value="0.6" selected>0.6</option><option value="0.85">0.85</option></select>
-        </div>
-        <textarea id="lm-prompt" rows="2" style="width:100%;margin-bottom:10px">Once upon a time, a little robot named Tim wanted to see the stars.</textarea>
-        <div style="margin-bottom:10px"><button class="action" id="lm-btn" onclick="genLM()">Generate Story (CPU)</button></div>
-        <div id="lm-out" class="term" style="min-height:110px">Click "Generate Story (CPU)" to sample from HyperDelta-RT v2.2...</div>
-      </div>
-    </div>
-  </section>
-
-  <!-- PANEL 4: FIGURES -->
-  <section id="tab-figures" class="panel">
     <div class="card">
-      <h2><span>300-DPI Publication Figures (<code>analysis/figures/</code>) — Click any figure to zoom</span></h2>
-      <div id="fig-grid" class="fig-grid" style="margin-top:12px"></div>
+      <div class="card-head">
+        <div>
+          <h2 class="card-title">Audited Research Suites Archive</h2>
+          <div class="card-sub">Consolidated summary of completed controlled and public benchmark suites</div>
+        </div>
+        <span class="pill pill-ok">0 HARD VIOLATIONS</span>
+      </div>
+      <div class="tbl-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Suite</th>
+              <th>Scale</th>
+              <th>Headline Result</th>
+              <th class="num">Audit Status</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr class="row-hl">
+              <td>3M S=3 Controlled Suite (5 Domains)</td>
+              <td class="mono">3.27M</td>
+              <td>6/6 paired wins across Sudoku, Maze, Carry Math, S5 NC&sup1;, and TinyStories (bootstrap p &le; 0.0004)</td>
+              <td class="num"><span class="pill pill-ok">PASS</span></td>
+            </tr>
+            <tr>
+              <td>13M 4&times; Scale-Up Verification</td>
+              <td class="mono">13.1M</td>
+              <td>TinyStories 10.75 ID / 10.30 OOD-512 PPL; 6&times;6 Hard Sudoku 97.6%; 11&times;11 Maze 99.6%</td>
+              <td class="num"><span class="pill pill-ok">PASS</span></td>
+            </tr>
+            <tr>
+              <td>Stanford Zoology MQAR</td>
+              <td class="mono">Iso-Param</td>
+              <td>99.95% at l=128 (#1 vs Attention 99.8%, Mamba 97.1%, DeltaNet)</td>
+              <td class="num"><span class="pill pill-ok">PASS</span></td>
+            </tr>
+            <tr>
+              <td>DeepMind Chomsky Hierarchy (OOD N=41..500)</td>
+              <td class="mono">Iso-Param</td>
+              <td>Parity OOD 84.57% vs Standard Transformer 52.0% (+32.6 pp)</td>
+              <td class="num"><span class="pill pill-ok">PASS</span></td>
+            </tr>
+            <tr>
+              <td>Maze 30&times;30 Hard Public (900-Cell)</td>
+              <td class="mono">7.2M / 13M</td>
+              <td>Zero-CoT 2D alternating scan + EMA evaluated on sapientinc/maze-30x30-hard-1k</td>
+              <td class="num"><span class="pill pill-ok">PASS</span></td>
+            </tr>
+            <tr>
+              <td>50M FineWeb-Edu (4K OOD)</td>
+              <td class="mono">50M</td>
+              <td>O(1) KV-cache 6.97&ndash;11.95 MiB at 4K&ndash;16K vs Std-12L 432 MiB / Huginn 2,048 MiB</td>
+              <td class="num"><span class="pill pill-ok">PASS</span></td>
+            </tr>
+            <tr>
+              <td>Pillar 5 Mechanistic Proofs</td>
+              <td class="mono">3.27M</td>
+              <td>20/20 checks PASS &mdash; causal division of labor (S5 -81%/-100% rel) &amp; calibrated adaptive halting</td>
+              <td class="num"><span class="pill pill-ok">PASS</span></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
     </div>
   </section>
 </main>
 
-<div id="lightbox" onclick="this.style.display='none'"><img id="lb-img" src="" /></div>
+<div id="lightbox" onclick="this.style.display='none'"><img id="lb-img" src="" alt="Enlarged figure" /></div>
 
 <script>
-const T_STEPS = [1, 2, 4, 8, 16, 32];
-let DEMOS = { ready: false, sudoku: [], maze: [] };
+const VALID_TABS = ['live', 'babylm', 'sudoku', 'lm125m', 'archive'];
+const RSI_ROUND_LABELS = ['Before (R0)', 'R1', 'R2', 'R3', 'R4', 'R5', 'R6 Final'];
+const RSI_THINK_LABELS = ['32T Fast', 'K=2 (256)', 'K=4 (256)', 'K=8 (256)', 'K=16 (256)'];
+const FIG_CAPTIONS = {
+  'fig1_ood_dominance.png': ['Figure 1 — Controlled 3M OOD Dominance', '6/6 domain wins across Sudoku, Braided Maze, Carry Math, S5 NC¹, and TinyStories LM.'],
+  'fig2_2d_scaling_pareto.png': ['Figure 2 — 2D Test-Time Compute Pareto', 'Parallel worlds (K) × silent recurrence depth (T) Pareto frontier without CoT.'],
+  'fig3_carry_extrapolation.png': ['Figure 3 — 16× Length Carry Extrapolation', 'Trained only on 2–4 digits; generalizes silently up to 64-digit ripple carries.'],
+  'fig4_ablation_necessity.png': ['Figure 4 — Architectural Ablation Necessity', 'Iso-parameter proof that Householder DeltaScan, signed reflection, and workspace are each essential.'],
+  'fig5_pillar5_mechanistic.png': ['Figure 5 — Mechanistic Division of Labor', 'Causal ablations and id_val-calibrated adaptive halting FLOP savings.'],
+  'fig6_frontier_and_benchmarks.png': ['Figure 6 — Frontier Scaling & External Benchmarks', '50M/125M FineWeb-Edu O(1) KV-cache alongside Chomsky OOD and Zoology MQAR.'],
+  'fig7_path_a_paradigm_breakthrough.png': ['Figure 7 — 1.0B Chinchilla & 64K Triton Kernel', 'HyperDelta-125M vs matched GPT-2-125M (3.91× 8K OOD PPL) and 3.30× FA2 Triton speed at 64K.'],
+  'fig8_latent_alphazero_rsi.png': ['Figure 8 — Latent AlphaZero Bounded RSI (91.50%)', 'Round 0→6 zero-label self-improvement: 74.98% → 91.50% on Official N=10,000 at 1.62× fewer FLOPs.'],
+};
+
+let BABYLM_DATA = null;
 let CURVES_DATA = null;
+let SCOREBOARD_DATA = null;
 let EVO_DATA = null;
+let REMOTE_LOG_FALLBACK = '';
+
+let babyLMChartMode = 'main';
+let selectedBabyLMRun = '';
+let overlayRange = 'zoom';
+let overlayMetric = 'word_ppl';
+let overlayFilter = 'key';
+let overlayHidden = {};
 let evoMode = 'interval';
 let evoSelectedId = null;
 let evoAutoLatest = true;
-let rsiChart2Mode = 'compare';
+
+let lastFleetSig = '';
+let lastBabyLMSig = '';
+let lastSudokuSig = '';
+let last125mCurveSig = '';
+let last125mTableSig = '';
 let lastEvoSig = '';
-let lastRsiCurveSig = '';
-let lastC125CurveSig = '';
-let lastSudCurveSig = '';
-let lastScoreboardSig = '';
-let lastLocalRecentSig = '';
-let lastColabSummarySig = '';
 let lastFigSig = '';
 
 function lsGet(k, defVal) {
@@ -4827,7 +7194,9 @@ function lsGet(k, defVal) {
 function lsSet(k, val) {
   try { localStorage.setItem(k, String(val)); } catch (e) {}
 }
-
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+}
 function safeUpdateDom(fn) {
   const sx = window.scrollX || 0;
   const sy = window.scrollY || 0;
@@ -4836,7 +7205,6 @@ function safeUpdateDom(fn) {
     window.scrollTo(sx, sy);
   }
 }
-
 function updateTermSmart(el, nextText) {
   if (!el) return;
   const txt = String(nextText ?? '');
@@ -4844,287 +7212,53 @@ function updateTermSmart(el, nextText) {
   const wasAtBottom = (el.scrollHeight - el.scrollTop - el.clientHeight) <= 40;
   const prevTop = el.scrollTop;
   el.textContent = txt;
-  if (wasAtBottom) {
-    el.scrollTop = el.scrollHeight;
-  } else {
-    el.scrollTop = prevTop;
-  }
+  el.scrollTop = wasAtBottom ? el.scrollHeight : prevTop;
 }
-
 function onToggleLogsDrawer(det) {
   lsSet('lrt_logs_open', det && det.open ? '1' : '0');
 }
-
-function setRsiChart2Mode(mode) {
-  rsiChart2Mode = mode;
-  lsSet('lrt_rsi_c2_mode', mode);
-  const cb = document.getElementById('rsi-c2-cmp-btn');
-  const lb = document.getElementById('rsi-c2-loss-btn');
-  if (cb) cb.classList.toggle('active', mode === 'compare');
-  if (lb) lb.classList.toggle('active', mode === 'loss');
-  if (CURVES_DATA && CURVES_DATA.rsi_live) {
-    safeUpdateDom(() => renderRsiDistillChart(CURVES_DATA.rsi_live));
-  }
+function zoomImg(src) {
+  document.getElementById('lb-img').src = src;
+  document.getElementById('lightbox').style.display = 'flex';
 }
-
-const RSI_ROUND_LABELS = ['Before (R0)', 'After R1', 'After R2', 'After R3', 'After R4', 'After R5', 'R6 Final'];
-const RSI_THINK_LABELS = ['32 loops (Fast)', '2× Think (256)', '4× Think (256)', '8× Think (256)', '16× Think (256)'];
-
-function renderRsiTrajectoryChart(containerId, tipId, rl) {
-  const rpts = (rl && rl.round_points) ? rl.round_points : [];
-  const st = (rl && rl.stage) ? rl.stage : {};
-  const fastPts = rpts.filter(p => p.fast_em_pct != null).map(p => ({ x: p.round, y: p.fast_em_pct, meta: p }));
-  const deepPts = rpts.filter(p => p.deep_em_pct != null).map(p => ({ x: p.round, y: p.deep_em_pct, meta: p }));
-  const maxRound = Math.max(st.total_rounds || 3, 3, ...rpts.map(p => p.round));
-  const xTicks = [];
-  for (let i = 0; i <= maxRound; i++) xTicks.push(i);
-
-  renderInteractiveChart(containerId, tipId, {
-    xLabel: 'Self-Play Round (0 Extra Human Answers)',
-    xMin: -0.15,
-    xMax: maxRound + 0.15,
-    xTicks,
-    xFmt: v => RSI_ROUND_LABELS[Math.round(v)] || `After Round ${Math.round(v)}`,
-    yMin: 35,
-    yMax: 100,
-    yFmt: v => `${Math.round(v)}%`,
-    fillFirst: false,
-    hLines: rl.targets || [
-      { label: 'Other Paper: HRM (55.0%)', y: 55.0, color: '#fbbf24' },
-      { label: 'Other Paper: TRM #1 (87.4%)', y: 87.4, color: '#94a3b8' },
-    ],
-    xTipFmt: (x, m) => {
-      const lbl = RSI_ROUND_LABELS[Math.round(x)] || `After Round ${Math.round(x)}`;
-      return m && m.verified_pool ? `${lbl} · Training Pool: ${m.verified_pool.toLocaleString()} puzzles` : lbl;
-    },
-    extraTip: m => {
-      if (!m) return '';
-      const bits = [];
-      if (m.round > 0 && m.unlabeled_solved != null) {
-        bits.push(`Learned ${m.unlabeled_solved.toLocaleString()} new puzzles on its own`);
-      }
-      if (m.deep_em_pct != null) {
-        const d0 = (rpts[0] && rpts[0].deep_em_pct != null) ? rpts[0].deep_em_pct : 73.7;
-        if (m.round > 0) {
-          const diff = m.deep_em_pct - d0;
-          bits.push(`Gain vs Before RSI: ${diff >= 0 ? '+' : ''}${diff.toFixed(2)}%`);
-        }
-      }
-      return bits.length ? `<div class="sub" style="margin-top:3px;font-size:10.5px">${esc(bits.join(' · '))}</div>` : '';
-    },
-    valFmt: v => `${v.toFixed(2)}%`,
-    series: [
-      { name: 'OURS — Deep Thinking (256 loops)', color: '#34d399', width: 3.1, points: deepPts },
-      { name: 'OURS — Fast Thinking (32 loops)', color: '#38bdf8', width: 2.7, points: fastPts },
-    ],
-  });
+function showTab(name, btn) {
+  if (!VALID_TABS.includes(name)) name = 'live';
+  document.querySelectorAll('.panel').forEach(p => p.classList.remove('active'));
+  document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+  const panel = document.getElementById('tab-' + name);
+  if (panel) panel.classList.add('active');
+  const targetBtn = btn || document.getElementById('btn-tab-' + name);
+  if (targetBtn) targetBtn.classList.add('active');
+  lsSet('lrt_active_tab', name);
 }
-
-function renderRsiDistillChart(rl) {
-  const titleEl = document.getElementById('rsi-c2-title');
-  const legEl = document.getElementById('rsi-c2-legend');
-
-  if (rsiChart2Mode === 'loss') {
-    const dp = (rl && rl.distill_points) ? rl.distill_points : [];
-    const totR = (rl && rl.stage && rl.stage.total_rounds) ? rl.stage.total_rounds : 5;
-    if (titleEl) titleEl.textContent = `2. Live Training Loss & Validation Accuracy (Rounds 1→${totR})`;
-    if (dp.length > 0) {
-      const lastP = dp[dp.length - 1];
-      if (legEl) {
-        legEl.innerHTML = `
-          <span class="leg-item"><span class="leg-dot" style="background:#34d399"></span>Validation Loss</span>
-          <span class="leg-item"><span class="leg-dot" style="background:#38bdf8"></span>Training Loss</span>
-          ${lastP.val_em_pct != null ? `<span class="badge b-pass">Latest Val Accuracy: ${lastP.val_em_pct.toFixed(1)}% (Round ${lastP.round}, Step ${lastP.raw_step.toLocaleString()})</span>` : ''}`;
-      }
-      const trPts = dp.filter(p => p.train_loss != null).map(p => ({ x: p.x, y: p.train_loss, meta: p }));
-      const vaPts = dp.filter(p => p.val_loss != null).map(p => ({ x: p.x, y: p.val_loss, meta: p }));
-      renderInteractiveChart('chart-rsi-distill', 'tip-rsi-distill', {
-        xLabel: `Self-Play Training Steps (Rounds 1 → ${totR})`,
-        yMin: 0,
-        fillFirst: false,
-        vLine: (rl.round_dividers && rl.round_dividers.length) ? rl.round_dividers[rl.round_dividers.length - 1] : null,
-        xTipFmt: (x, m) => m ? `Round ${m.round} · Step ${m.raw_step.toLocaleString()}` : `Step ${x}`,
-        extraTip: m => m && m.val_em_pct != null ? `<div class="sub" style="margin-top:3px;font-size:10.5px">Val Accuracy: ${m.val_em_pct.toFixed(1)}%${m.sps ? ' · ' + m.sps + ' st/s' : ''}</div>` : '',
-        valFmt: v => v.toFixed(4),
-        series: [
-          { name: 'Validation Loss', color: '#34d399', width: 2.6, points: vaPts },
-          { name: 'Training Loss', color: '#38bdf8', width: 2.1, dashed: true, points: trPts },
-        ],
-      });
-    } else {
-      if (legEl) legEl.innerHTML = '<span class="badge b-vio">Currently solving puzzles on its own (Step A+B) — Training Loss starts automatically in Step C!</span>';
-      document.getElementById('chart-rsi-distill').innerHTML = '<div class="sub" style="padding:52px 14px;text-align:center">Round 1 is currently solving 4,000 unlabeled puzzles to build its self-taught training set.<br/>Training Loss &amp; Validation Accuracy curve will stream live here the moment Step C begins!</div>';
-    }
-    return;
-  }
-
-  // Default mode: 'compare' — OURS BEFORE RSI (Round 0) vs OURS AFTER RSI (Latest Round) by Thinking Loops!
-  if (titleEl) titleEl.textContent = '2. Our Model: Before RSI vs. After RSI (By Thinking Loops)';
-  const beforeLad = (rl && rl.before_ladder) ? rl.before_ladder : [];
-  const afterLad = (rl && rl.after_ladder) ? rl.after_ladder : [];
-  const afterRd = rl ? rl.after_round : null;
-
-  if (legEl) {
-    legEl.innerHTML = afterLad.length
-      ? `<span class="leg-item"><span class="leg-dot" style="background:#34d399"></span><b>OURS AFTER RSI (Round ${afterRd})</b></span>
-         <span class="leg-item"><span class="leg-dot" style="background:#94a3b8"></span>OURS BEFORE RSI (Round 0)</span>`
-      : `<span class="leg-item"><span class="leg-dot" style="background:#94a3b8"></span><b>OURS BEFORE RSI (Round 0)</b></span>
-         <span class="badge b-vio">OURS AFTER RSI: Waiting for Round 1 to finish...</span>`;
-  }
-
-  const beforeMap = {};
-  beforeLad.forEach(p => { beforeMap[p.x] = p; });
-  const afterMap = {};
-  afterLad.forEach(p => { afterMap[p.x] = p; });
-
-  const chartSeries = [];
-  if (afterLad.length) {
-    chartSeries.push({
-      name: `OURS AFTER RSI (After Round ${afterRd})`,
-      color: '#34d399',
-      width: 3.1,
-      points: afterLad.map(p => ({ x: p.x, y: p.em_pct, meta: p })),
-    });
-  }
-  chartSeries.push({
-    name: 'OURS BEFORE RSI (Round 0)',
-    color: '#94a3b8',
-    width: 2.3,
-    dashed: true,
-    points: beforeLad.map(p => ({ x: p.x, y: p.em_pct, meta: p })),
-  });
-
-  renderInteractiveChart('chart-rsi-distill', 'tip-rsi-distill', {
-    xLabel: 'How Much Thinking Time We Give OUR Model (Zero Chain-of-Thought)',
-    xMin: -0.2,
-    xMax: 4.2,
-    xTicks: [0, 1, 2, 3, 4],
-    xFmt: v => RSI_THINK_LABELS[Math.round(v)] || '',
-    yMin: 35,
-    yMax: 100,
-    yFmt: v => `${Math.round(v)}%`,
-    fillFirst: afterLad.length > 0,
-    xTipFmt: x => RSI_THINK_LABELS[Math.round(x)] || '',
-    extraTip: m => {
-      if (!m) return '';
-      const b = beforeMap[m.x];
-      const a = afterMap[m.x];
-      if (b && a) {
-        const diff = a.em_pct - b.em_pct;
-        return `<div style="margin-top:4px;font-weight:700;color:${diff >= 0 ? 'var(--emerald)' : 'var(--rose)'}">RSI Improvement: ${diff >= 0 ? '+' : ''}${diff.toFixed(2)}%</div>`;
-      }
-      return `<div class="sub" style="margin-top:3px;font-size:10.5px">Waiting for After Round 1 comparison...</div>`;
-    },
-    valFmt: v => `${v.toFixed(2)}%`,
-    series: chartSeries,
-  });
+function fmtEtaSec(sec) {
+  if (sec === null || sec === undefined || !isFinite(sec) || sec < 0) return '—';
+  const m = Math.round(sec / 60);
+  if (m < 60) return `~${m}m`;
+  return `~${Math.floor(m / 60)}h ${m % 60}m`;
 }
-
-function renderRsiLivePanel(rl) {
-  if (!rl) return;
-  const st = rl.stage || {};
-  const rpts = rl.round_points || [];
-  const r0 = rpts[0] || { fast_em_pct: 43.9, deep_em_pct: 73.7, verified_pool: 1000 };
-  const latestR = rpts[rpts.length - 1] || r0;
-  const hasAfter = latestR.round >= 1;
-
-  const badge = document.getElementById('rsi-live-badge');
-  if (badge) {
-    const f10Pct = (rl.final_10k && rl.final_10k.em_pct != null) ? rl.final_10k.em_pct : null;
-    badge.textContent = st.stage_code === 'done'
-      ? (f10Pct != null ? `COMPLETE · ${f10Pct.toFixed(2)}% N=10k` : `ALL ${st.total_rounds || 6} ROUNDS COMPLETE`)
-      : (st.active ? `LIVE · ROUND ${st.current_round}/${st.total_rounds}` : 'READY');
-    badge.className = 'badge ' + (st.stage_code === 'done' || st.active ? 'b-pass' : 'b-vio');
-  }
-
-  // Clear 3-pill Plain-English Summary Bar right above the charts!
-  const sumEl = document.getElementById('rsi-summary-pills');
-  if (sumEl) {
-    const f0 = r0.fast_em_pct != null ? r0.fast_em_pct.toFixed(1) + '%' : '43.9%';
-    const d0 = r0.deep_em_pct != null ? r0.deep_em_pct.toFixed(1) + '%' : '73.7%';
-    let nowPill = `<span class="badge b-vio">OURS NOW: Running Round ${st.current_round || 1}... (awaiting Round ${st.current_round || 1} score)</span>`;
-    if (hasAfter) {
-      const df = (latestR.fast_em_pct != null && r0.fast_em_pct != null) ? (latestR.fast_em_pct - r0.fast_em_pct) : null;
-      const dd = (latestR.deep_em_pct != null && r0.deep_em_pct != null) ? (latestR.deep_em_pct - r0.deep_em_pct) : null;
-      const fStr = latestR.fast_em_pct != null ? `${latestR.fast_em_pct.toFixed(1)}%${df != null ? ' (' + (df >= 0 ? '+' : '') + df.toFixed(1) + '%)' : ''}` : '—';
-      const dStr = latestR.deep_em_pct != null ? `${latestR.deep_em_pct.toFixed(1)}%${dd != null ? ' (' + (dd >= 0 ? '+' : '') + dd.toFixed(1) + '%)' : ''}` : '—';
-      nowPill = `<span class="badge b-pass">OURS NOW (After R${latestR.round}): ${fStr} fast / ${dStr} deep</span>`;
-    }
-    const sp = st.self_play;
-    const learnedBase = Math.max(0, (latestR.verified_pool || 1000) - 1000);
-    const liveAdded = (sp && st.stage_code === 'self_play' && sp.verified > 0) ? sp.verified : 0;
-    const learnedTxt = liveAdded > 0
-      ? `${(learnedBase + liveAdded).toLocaleString()} puzzles solved on its own so far (+${liveAdded.toLocaleString()} live in R${sp.round})`
-      : (learnedBase > 0 ? `${learnedBase.toLocaleString()} puzzles learned on its own (Total pool: ${(latestR.verified_pool || 1000).toLocaleString()})` : 'Starting self-play on 4,000 brand-new puzzles...');
-    const n10Pill = (rl.final_10k && rl.final_10k.em_pct != null)
-      ? `<span class="badge b-pass">Full 10,000-Puzzle Final Score: ${rl.final_10k.em_pct.toFixed(2)}%</span>`
-      : '';
-    sumEl.innerHTML = `
-      <span class="badge b-info">OURS BEFORE RSI: ${f0} fast / ${d0} deep</span>
-      ${nowPill}
-      <span class="badge b-warn">Puzzles Learned On Its Own: ${esc(learnedTxt)}</span>
-      ${n10Pill}`;
-  }
-
-  const sp = st.self_play;
-  let spDetail = '';
-  if (sp && st.stage_code === 'self_play') {
-    spDetail = sp.done > 0
-      ? `Currently solving new puzzles on its own: <b>${sp.done.toLocaleString()} / ${sp.total.toLocaleString()}</b> (${st.stage_pct}%) &middot; Solved &amp; math-verified: <b style="color:var(--emerald)">${sp.verified.toLocaleString()} (${sp.verified_pct}%)</b>`
-      : `Currently solving first 1,024 / ${sp.total.toLocaleString()} brand-new puzzles on its own (zero human answers given)...`;
-  } else if (st.stage_code === 'distill') {
-    spDetail = `Training OUR model on its own math-verified solutions (${st.stage_pct}% of Round ${st.current_round} complete) — switch Chart 2 to "Live Training Loss" to watch loss drop!`;
-  } else if (st.latest_line) {
-    spDetail = esc(st.latest_line);
-  }
-
-  const pct = Math.max(2, Math.min(100, st.stage_pct || 0));
-  const pBox = document.getElementById('rsi-progress-box');
-  if (pBox) {
-    pBox.innerHTML = `
-      <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;margin-bottom:4px">
-        <b style="font-size:12.5px;color:var(--text)">${esc(st.stage_label || 'Self-Improvement Active')}</b>
-        <span class="badge b-vio">${st.stage_pct != null ? st.stage_pct.toFixed(1) + '%' : '—'}</span>
-      </div>
-      <div class="prog-track"><div class="prog-fill" style="width:${pct}%"></div></div>
-      ${spDetail ? `<div class="sub" style="font-size:11.5px">${spDetail}</div>` : ''}`;
-  }
-
-  renderRsiTrajectoryChart('chart-rsi-traj', 'tip-rsi-traj', rl);
-  renderRsiDistillChart(rl);
-  if (document.getElementById('chart-rsi-traj-t2')) {
-    renderRsiTrajectoryChart('chart-rsi-traj-t2', 'tip-rsi-traj-t2', rl);
-  }
-}
-
 function fmtStepK(x) {
-  if (Math.abs(x) >= 1000) {
+  if (Math.abs(x) >= 1e6) return `${(x / 1e6).toFixed(1)}M`;
+  if (Math.abs(x) >= 1e3) {
     const k = x / 1000;
     return Number.isInteger(k) ? `${k}k` : `${k.toFixed(1)}k`;
   }
   return Number.isInteger(x) ? String(x) : x.toFixed(1);
 }
 
-function fmtEta(mins) {
-  if (mins === null || mins === undefined || !isFinite(mins)) return '';
-  if (mins < 60) return `~${Math.round(mins)}m`;
-  const h = Math.floor(mins / 60);
-  const m = Math.round(mins % 60);
-  return `~${h}h ${m}m`;
-}
-
+/* Reusable Zero-CDN Interactive SVG Chart Engine */
 function renderInteractiveChart(containerId, tipId, opts) {
   const host = document.getElementById(containerId);
   const tip = document.getElementById(tipId);
   if (!host) return;
   const series = (opts.series || []).filter(s => s.points && s.points.length);
   if (!series.length) {
-    host.innerHTML = '<div class="sub" style="padding:28px 12px;text-align:center">Waiting for training data points...</div>';
+    host.innerHTML = `<div class="empty-state">${esc(opts.emptyText || 'Waiting for data points...')}</div>`;
     return;
   }
 
-  const W = opts.width || 640, H = opts.height || 268;
-  const pad = { l: 50, r: 18, t: 20, b: 34 };
+  const W = opts.width || 620, H = opts.height || 260;
+  const pad = { l: 48, r: 18, t: 18, b: 36 };
   const pw = W - pad.l - pad.r, ph = H - pad.t - pad.b;
 
   const allX = [], allY = [];
@@ -5133,7 +7267,6 @@ function renderInteractiveChart(containerId, tipId, opts) {
   let xMin = opts.xMin !== undefined ? opts.xMin : Math.min(...allX);
   let xMax = opts.xMax !== undefined ? opts.xMax : Math.max(...allX);
   if (xMax <= xMin) { xMin -= 1; xMax += 1; }
-
   let yMin = opts.yMin !== undefined ? opts.yMin : Math.min(...allY);
   let yMax = opts.yMax !== undefined ? opts.yMax : Math.max(...allY);
   if (yMax <= yMin) { yMin -= 0.1; yMax += 0.1; }
@@ -5143,82 +7276,65 @@ function renderInteractiveChart(containerId, tipId, opts) {
   const sx = x => pad.l + ((x - xMin) / (xMax - xMin)) * pw;
   const sy = y => pad.t + ph - ((y - yMin) / (yMax - yMin)) * ph;
 
-  // Gridlines
-  let svgParts = [];
-  const nYTicks = 5;
-  for (let i = 0; i <= nYTicks; i++) {
-    const val = yMin + (i / nYTicks) * (yMax - yMin);
+  const svg = [];
+  for (let i = 0; i <= 4; i++) {
+    const val = yMin + (i / 4) * (yMax - yMin);
     const yy = sy(val);
-    svgParts.push(`<line x1="${pad.l}" y1="${yy.toFixed(1)}" x2="${W - pad.r}" y2="${yy.toFixed(1)}" stroke="#1a2942" stroke-width="1"/>`);
+    svg.push(`<line x1="${pad.l}" y1="${yy.toFixed(1)}" x2="${W - pad.r}" y2="${yy.toFixed(1)}" stroke="rgba(148,163,184,0.10)" stroke-width="1"/>`);
     const lbl = opts.yFmt ? opts.yFmt(val) : (val >= 100 ? val.toFixed(0) : (val >= 10 ? val.toFixed(1) : val.toFixed(2)));
-    svgParts.push(`<text x="${pad.l - 7}" y="${(yy + 3.5).toFixed(1)}" text-anchor="end" fill="#8fa3c8" font-size="10.5" font-family="ui-monospace,Consolas,monospace">${esc(lbl)}</text>`);
+    svg.push(`<text x="${pad.l - 8}" y="${(yy + 3.5).toFixed(1)}" text-anchor="end" fill="#8b9bb4" font-size="10.5" font-family="ui-monospace,Consolas,monospace">${esc(lbl)}</text>`);
   }
-  const xTickVals = Array.isArray(opts.xTicks) && opts.xTicks.length
+  const xTicks = Array.isArray(opts.xTicks) && opts.xTicks.length
     ? opts.xTicks
-    : Array.from({ length: 6 }, (_, i) => xMin + (i / 5) * (xMax - xMin));
-  xTickVals.forEach(val => {
+    : Array.from({ length: 5 }, (_, i) => xMin + (i / 4) * (xMax - xMin));
+  xTicks.forEach(val => {
     const xx = sx(val);
-    svgParts.push(`<line x1="${xx.toFixed(1)}" y1="${pad.t}" x2="${xx.toFixed(1)}" y2="${H - pad.b}" stroke="#142038" stroke-width="1"/>`);
+    svg.push(`<line x1="${xx.toFixed(1)}" y1="${pad.t}" x2="${xx.toFixed(1)}" y2="${H - pad.b}" stroke="rgba(148,163,184,0.06)" stroke-width="1"/>`);
     const lbl = opts.xFmt ? opts.xFmt(val) : fmtStepK(val);
-    svgParts.push(`<text x="${xx.toFixed(1)}" y="${H - pad.b + 16}" text-anchor="middle" fill="#8fa3c8" font-size="10.5" font-family="ui-monospace,Consolas,monospace">${esc(lbl)}</text>`);
+    svg.push(`<text x="${xx.toFixed(1)}" y="${H - pad.b + 16}" text-anchor="middle" fill="#8b9bb4" font-size="10.5" font-family="ui-monospace,Consolas,monospace">${esc(lbl)}</text>`);
   });
   if (opts.xLabel) {
-    svgParts.push(`<text x="${pad.l + pw / 2}" y="${H - 4}" text-anchor="middle" fill="#6f87b0" font-size="10.5" font-family="ui-monospace,Consolas,monospace">${esc(opts.xLabel)}</text>`);
+    svg.push(`<text x="${pad.l + pw / 2}" y="${H - 4}" text-anchor="middle" fill="#64748b" font-size="10.5" font-family="ui-monospace,Consolas,monospace">${esc(opts.xLabel)}</text>`);
   }
 
-  // Optional vertical divider (Phase 1 -> Phase 2 Blackwell Resume)
-  if (opts.vLine && opts.vLine.x >= xMin && opts.vLine.x <= xMax) {
-    const vx = sx(opts.vLine.x);
-    svgParts.push(`<rect x="${vx.toFixed(1)}" y="${pad.t}" width="${Math.max(0, W - pad.r - vx).toFixed(1)}" height="${ph}" fill="rgba(167,139,250,0.06)"/>`);
-    svgParts.push(`<line x1="${vx.toFixed(1)}" y1="${pad.t}" x2="${vx.toFixed(1)}" y2="${H - pad.b}" stroke="#a78bfa" stroke-width="1.5" stroke-dasharray="5,4"/>`);
-    const anchor = (vx > W - 210) ? 'end' : 'start';
-    const tx = anchor === 'end' ? vx - 6 : vx + 6;
-    svgParts.push(`<text x="${tx.toFixed(1)}" y="${pad.t + 12}" text-anchor="${anchor}" fill="#c4b5fd" font-size="10.5" font-weight="700" font-family="ui-monospace,Consolas,monospace">${esc(opts.vLine.label)}</text>`);
-  }
-
-  // Optional horizontal reference target lines
   (opts.hLines || []).forEach(hl => {
     if (hl.y < yMin || hl.y > yMax) return;
     const hy = sy(hl.y);
-    svgParts.push(`<line x1="${pad.l}" y1="${hy.toFixed(1)}" x2="${W - pad.r}" y2="${hy.toFixed(1)}" stroke="${hl.color}" stroke-width="1.35" stroke-dasharray="6,4" opacity="0.88"/>`);
-    svgParts.push(`<text x="${W - pad.r - 4}" y="${(hy - 4).toFixed(1)}" text-anchor="end" fill="${hl.color}" font-size="10.5" font-weight="700" font-family="ui-monospace,Consolas,monospace">${esc(hl.label)}</text>`);
+    svg.push(`<line x1="${pad.l}" y1="${hy.toFixed(1)}" x2="${W - pad.r}" y2="${hy.toFixed(1)}" stroke="${hl.color}" stroke-width="1.25" stroke-dasharray="5,4" opacity="0.82"/>`);
+    svg.push(`<text x="${W - pad.r - 4}" y="${(hy - 4).toFixed(1)}" text-anchor="end" fill="${hl.color}" font-size="10" font-weight="600" font-family="ui-monospace,Consolas,monospace">${esc(hl.label)}</text>`);
   });
 
-  // Series area + polylines + dots
   series.forEach((s, si) => {
     const pts = s.points;
     const dPath = pts.map((p, i) => `${i === 0 ? 'M' : 'L'}${sx(p.x).toFixed(1)},${sy(p.y).toFixed(1)}`).join(' ');
     if (si === 0 && opts.fillFirst && pts.length > 1) {
       const aPath = `${dPath} L${sx(pts[pts.length - 1].x).toFixed(1)},${(H - pad.b).toFixed(1)} L${sx(pts[0].x).toFixed(1)},${(H - pad.b).toFixed(1)} Z`;
-      svgParts.push(`<path d="${aPath}" fill="${s.color}" opacity="0.09"/>`);
+      svg.push(`<path d="${aPath}" fill="${s.color}" opacity="0.08"/>`);
     }
-    svgParts.push(`<path d="${dPath}" fill="none" stroke="${s.color}" stroke-width="${s.width || 2.3}" stroke-linejoin="round" stroke-linecap="round"${s.dashed ? ' stroke-dasharray="4,3"' : ''}/>`);
-    if (pts.length <= 65) {
+    svg.push(`<path d="${dPath}" fill="none" stroke="${s.color}" stroke-width="${s.width || 2.3}" stroke-linejoin="round" stroke-linecap="round"${s.dashed ? ' stroke-dasharray="4,3"' : ''}/>`);
+    if (pts.length <= 45) {
       pts.forEach((p, pi) => {
-        const isLast = pi === pts.length - 1;
-        const r = isLast ? 4.2 : (pts.length <= 24 ? 2.7 : 1.9);
-        svgParts.push(`<circle cx="${sx(p.x).toFixed(1)}" cy="${sy(p.y).toFixed(1)}" r="${r}" fill="${s.color}" stroke="#070d1a" stroke-width="1"/>`);
+        const r = pi === pts.length - 1 ? 3.8 : 2.3;
+        svg.push(`<circle cx="${sx(p.x).toFixed(1)}" cy="${sy(p.y).toFixed(1)}" r="${r}" fill="${s.color}" stroke="#0b111e" stroke-width="1"/>`);
       });
     }
   });
 
-  // Crosshair + interactive overlay
   const chId = containerId + '-ch';
   const hiId = containerId + '-hi';
-  svgParts.push(`<line id="${chId}" x1="0" y1="${pad.t}" x2="0" y2="${H - pad.b}" stroke="#38bdf8" stroke-width="1.2" stroke-dasharray="3,3" visibility="hidden"/>`);
-  svgParts.push(`<g id="${hiId}"></g>`);
-  svgParts.push(`<rect x="${pad.l}" y="${pad.t}" width="${pw}" height="${ph}" fill="transparent" style="cursor:crosshair" class="chart-hit"/>`);
+  svg.push(`<line id="${chId}" x1="0" y1="${pad.t}" x2="0" y2="${H - pad.b}" stroke="rgba(148,163,184,0.45)" stroke-width="1" stroke-dasharray="3,3" visibility="hidden"/>`);
+  svg.push(`<g id="${hiId}"></g>`);
+  svg.push(`<rect x="${pad.l}" y="${pad.t}" width="${pw}" height="${ph}" fill="transparent" style="cursor:crosshair" class="chart-hit"/>`);
 
-  host.innerHTML = `<svg class="chart-svg" viewBox="0 0 ${W} ${H}">${svgParts.join('')}</svg>`;
+  host.innerHTML = `<svg class="chart-svg" viewBox="0 0 ${W} ${H}">${svg.join('')}</svg>`;
 
-  // Unique sorted x-grid for snapping crosshair
   const xSet = Array.from(new Set(allX)).sort((a, b) => a - b);
   const svgEl = host.querySelector('svg');
   const hitEl = host.querySelector('.chart-hit');
   const chEl = document.getElementById(chId);
   const hiEl = document.getElementById(hiId);
 
-  function showAtClientX(clientX) {
+  function showAt(clientX) {
     const rect = svgEl.getBoundingClientRect();
     const relX = ((clientX - rect.left) / rect.width) * W;
     const xVal = xMin + ((relX - pad.l) / pw) * (xMax - xMin);
@@ -5232,39 +7348,34 @@ function renderInteractiveChart(containerId, tipId, opts) {
     chEl.setAttribute('x2', nx.toFixed(1));
     chEl.setAttribute('visibility', 'visible');
 
-    let dotsHtml = '';
-    let rowsHtml = [];
-    let metaP = null;
+    let dots = '', rows = [], metaP = null;
     series.forEach(s => {
-      // Find exact or nearest point within 2% of range
       let bestP = null, bd = Infinity;
       for (let i = 0; i < s.points.length; i++) {
         const d = Math.abs(s.points[i].x - nearest);
         if (d < bd) { bd = d; bestP = s.points[i]; }
       }
-      if (bestP && bd <= (xMax - xMin) * 0.04 + 1e-6) {
+      if (bestP && bd <= (xMax - xMin) * 0.05 + 1e-6) {
         if (!metaP && bestP.meta) metaP = bestP.meta;
-        dotsHtml += `<circle cx="${sx(bestP.x).toFixed(1)}" cy="${sy(bestP.y).toFixed(1)}" r="5" fill="${s.color}" stroke="#ffffff" stroke-width="1.6"/>`;
-        const vStr = opts.valFmt ? opts.valFmt(bestP.y, s) : bestP.y.toFixed(4);
-        rowsHtml.push(`<div><span class="leg-dot" style="background:${s.color};margin-right:5px"></span><span style="color:#b7c9e8">${esc(s.name)}:</span> <b style="color:#fff">${esc(vStr)}</b></div>`);
+        dots += `<circle cx="${sx(bestP.x).toFixed(1)}" cy="${sy(bestP.y).toFixed(1)}" r="4.5" fill="${s.color}" stroke="#ffffff" stroke-width="1.5"/>`;
+        const vStr = opts.valFmt ? opts.valFmt(bestP.y, s) : bestP.y.toFixed(3);
+        rows.push(`<div><span class="leg-dot" style="background:${s.color};margin-right:5px"></span><span style="color:#cbd5e1">${esc(s.name)}:</span> <b style="color:#fff">${esc(vStr)}</b></div>`);
       }
     });
-    hiEl.innerHTML = dotsHtml;
-
-    let hdrTxt = opts.xTipFmt ? opts.xTipFmt(nearest, metaP) : `${opts.xLabel || 'Step'}: ${fmtStepK(nearest)}`;
-    let extraTxt = opts.extraTip ? opts.extraTip(metaP) : '';
-    tip.innerHTML = `<div style="color:var(--cyan);font-weight:700;margin-bottom:4px;border-bottom:1px solid #223557;padding-bottom:3px">${esc(hdrTxt)}</div>${rowsHtml.join('')}${extraTxt}`;
+    hiEl.innerHTML = dots;
+    const hdr = opts.xTipFmt ? opts.xTipFmt(nearest, metaP) : fmtStepK(nearest);
+    const ext = opts.extraTip ? opts.extraTip(metaP) : '';
+    tip.innerHTML = `<div style="color:var(--cyan);font-weight:700;margin-bottom:4px;border-bottom:1px solid var(--border);padding-bottom:3px">${esc(hdr)}</div>${rows.join('')}${ext}`;
     tip.style.display = 'block';
 
     const wrapRect = host.parentElement.getBoundingClientRect();
     let leftPx = (clientX - wrapRect.left) + 14;
-    if (leftPx + 205 > wrapRect.width) leftPx = Math.max(8, (clientX - wrapRect.left) - 210);
+    if (leftPx + 195 > wrapRect.width) leftPx = Math.max(8, (clientX - wrapRect.left) - 205);
     tip.style.left = leftPx + 'px';
-    tip.style.top = '34px';
+    tip.style.top = '36px';
   }
-
-  hitEl.addEventListener('mousemove', e => showAtClientX(e.clientX));
-  hitEl.addEventListener('touchmove', e => { if (e.touches && e.touches[0]) showAtClientX(e.touches[0].clientX); }, { passive: true });
+  hitEl.addEventListener('mousemove', e => showAt(e.clientX));
+  hitEl.addEventListener('touchmove', e => { if (e.touches && e.touches[0]) showAt(e.touches[0].clientX); }, { passive: true });
   hitEl.addEventListener('mouseleave', () => {
     chEl.setAttribute('visibility', 'hidden');
     hiEl.innerHTML = '';
@@ -5272,223 +7383,1391 @@ function renderInteractiveChart(containerId, tipId, opts) {
   });
 }
 
-function renderSudokuLiveCharts(sl) {
-  const pts = (sl && sl.points) ? sl.points : [];
-  const latest = (sl && sl.latest) ? sl.latest : {};
-  const resumeX = sl.resume_step || 36000;
-
-  // Update KPI #2 & live summary strip
-  const stepEl = document.getElementById('kpi-sota-step');
-  const subEl = document.getElementById('kpi-sota-sub');
-  if (latest.total_step) {
-    const p2Label = latest.phase === 2 ? `P2 ${fmtStepK(latest.phase2_step)}/${fmtStepK(latest.phase2_target)}` : `P1 ${fmtStepK(latest.total_step)}`;
-    stepEl.textContent = `${latest.val_em_pct != null ? latest.val_em_pct.toFixed(1) + '%' : '—'} EM (${p2Label})`;
-    const etaStr = latest.eta_min != null ? ` · ETA ${fmtEta(latest.eta_min)}` : '';
-    subEl.textContent = `Loss ${latest.val_loss != null ? latest.val_loss.toFixed(4) : '—'} · Best EM ${latest.best_val_em_pct != null ? latest.best_val_em_pct.toFixed(1) + '%' : '—'}${latest.steps_per_sec ? ' · ' + latest.steps_per_sec + ' st/s' : ''}${etaStr}`;
+/* =================================================================== */
+/* TAB 1: COMPACT FLEET STRIP (ACTIVE EXPANDED, IDLE AS QUIET PILLS)   */
+/* =================================================================== */
+function miniSparkSvg(history, nGpus) {
+  if (!history || history.length < 2) return '';
+  const W = 128, H = 34;
+  const sx = i => 2 + (i / (history.length - 1)) * (W - 4);
+  const sy = v => H - 3 - (Math.max(0, Math.min(100, v || 0)) / 100) * (H - 6);
+  const cols = ['#34d399', '#38bdf8'];
+  const paths = [];
+  for (let g = 0; g < Math.min(2, nGpus); g++) {
+    const d = history.map((h, i) => `${i === 0 ? 'M' : 'L'}${sx(i).toFixed(1)},${sy((h.gpus_util || [])[g]).toFixed(1)}`).join(' ');
+    paths.push(`<path d="${d}" fill="none" stroke="${cols[g]}" stroke-width="1.6" stroke-linejoin="round"/>`);
   }
-
-  const strip = document.getElementById('live-curve-strip');
-  if (latest.total_step) {
-    strip.innerHTML = `
-      <span class="badge b-vio">Total Step: ${latest.total_step.toLocaleString()} (P1 36k + P2 ${(latest.phase2_step || 0).toLocaleString()} / ${(latest.phase2_target || 60000).toLocaleString()})</span>
-      <span class="badge b-info">Train Loss: ${latest.train_loss != null ? latest.train_loss.toFixed(4) : '—'}</span>
-      <span class="badge b-pass">Val Loss: ${latest.val_loss != null ? latest.val_loss.toFixed(4) : '—'}</span>
-      <span class="badge b-pass">Val EM: ${latest.val_em_pct != null ? latest.val_em_pct.toFixed(2) + '%' : '—'} (Best: ${latest.best_val_em_pct != null ? latest.best_val_em_pct.toFixed(2) + '%' : '—'})</span>
-      <span class="badge b-info">Tok Acc: ${latest.val_tok_pct != null ? latest.val_tok_pct.toFixed(2) + '%' : '—'}</span>
-      ${latest.steps_per_sec ? `<span class="badge b-warn">${latest.steps_per_sec} st/s${latest.eta_min != null ? ' · ETA ' + fmtEta(latest.eta_min) : ''}</span>` : ''}
-      <span class="sub">P1=${sl.phase1_count} pts · P2=${sl.phase2_count} live pts</span>`;
-  }
-
-  const xTipFmt = (x, m) => {
-    if (m && m.phase === 2) return `Phase 2 Blackwell: Step ${m.raw_step.toLocaleString()} (Total ${x.toLocaleString()})`;
-    return `Phase 1 RTX 4080: Step ${x.toLocaleString()}`;
-  };
-  const extraTip = m => {
-    if (!m) return '';
-    const bits = [];
-    if (m.lr != null) bits.push(`lr=${m.lr.toExponential(1)}`);
-    if (m.steps_per_sec != null) bits.push(`${m.steps_per_sec} st/s`);
-    return bits.length ? `<div class="sub" style="margin-top:3px;font-size:10.5px">${esc(bits.join(' · '))}</div>` : '';
-  };
-
-  // Chart 1: Train Loss vs Val Loss
-  const trainPts = pts.filter(p => p.train_loss != null).map(p => ({ x: p.x, y: p.train_loss, meta: p }));
-  const valPts = pts.filter(p => p.val_loss != null).map(p => ({ x: p.x, y: p.val_loss, meta: p }));
-  renderInteractiveChart('chart-sudoku-loss', 'tip-sudoku-loss', {
-    xLabel: 'Cumulative Training Steps (P1 0→36k + LIVE P2 Blackwell 36k→96k)',
-    xMin: 0,
-    yMin: 0,
-    fillFirst: false,
-    vLine: { x: resumeX, label: 'Blackwell 96GB Resume (bs=256, N_sup=8)' },
-    xTipFmt,
-    extraTip,
-    valFmt: v => v.toFixed(4),
-    series: [
-      { name: 'Val Loss', color: '#34d399', width: 2.5, points: valPts },
-      { name: 'Train Loss', color: '#38bdf8', width: 2.0, dashed: true, points: trainPts },
-    ],
-  });
-
-  // Chart 2: Val Exact Match % & Val Token Acc % vs SOTA Targets
-  const emPts = pts.filter(p => p.val_em_pct != null).map(p => ({ x: p.x, y: p.val_em_pct, meta: p }));
-  const tokPts = pts.filter(p => p.val_tok_pct != null).map(p => ({ x: p.x, y: p.val_tok_pct, meta: p }));
-  renderInteractiveChart('chart-sudoku-acc', 'tip-sudoku-acc', {
-    xLabel: 'Cumulative Training Steps (id_val EM @T=32; T=256 Eval adds +10–14pp!)',
-    xMin: 0,
-    yMin: 0,
-    yMax: 100,
-    yFmt: v => `${Math.round(v)}%`,
-    fillFirst: true,
-    vLine: { x: resumeX, label: 'Blackwell 96GB Resume' },
-    hLines: sl.targets || [],
-    xTipFmt,
-    extraTip,
-    valFmt: v => `${v.toFixed(2)}%`,
-    series: [
-      { name: 'Val Exact Match', color: '#34d399', width: 2.6, points: emPts },
-      { name: 'Val Token Acc', color: '#38bdf8', width: 1.9, dashed: true, points: tokPts },
-    ],
-  });
+  return `<div title="Rolling GPU utilization" style="background:#0b111e;border:1px solid var(--border);border-radius:8px;padding:4px 6px">
+    <svg width="${W}" height="${H}" viewBox="0 0 ${W} ${H}" style="display:block">${paths.join('')}</svg>
+  </div>`;
 }
 
-function renderExplorerCurve() {
-  if (!CURVES_DATA || !CURVES_DATA.explorer_groups) return;
-  const sel = document.getElementById('curve-exp-sel');
-  const gid = sel.value;
-  if (gid) lsSet('lrt_curve_exp', gid);
-  const grp = CURVES_DATA.explorer_groups.find(g => g.id === gid) || CURVES_DATA.explorer_groups[0];
-  if (!grp) return;
-
-  document.getElementById('curve-exp-legend').innerHTML = (grp.series || []).map(s =>
-    `<span class="leg-item"><span class="leg-dot" style="background:${s.color}"></span>${esc(s.name)}</span>`
-  ).join('');
-
-  const isTokens = (grp.x_label || '').includes('Tokens');
-  renderInteractiveChart('chart-explorer', 'tip-explorer', {
-    width: 1120,
-    height: 270,
-    xLabel: grp.x_label || 'Step',
-    xFmt: v => isTokens ? `${v.toFixed(0)}M` : fmtStepK(v),
-    xTipFmt: v => isTokens ? `${v.toFixed(1)}M Tokens` : `Step ${Math.round(v).toLocaleString()}`,
-    valFmt: v => v >= 10 ? v.toFixed(2) : v.toFixed(4),
-    fillFirst: false,
-    series: (grp.series || []).map(s => ({
-      name: s.name,
-      color: s.color,
-      width: s.name.includes('HyperDelta') || s.name === 'Val Loss' ? 2.6 : 2.1,
-      points: s.points || [],
-    })),
-  });
+function renderGpuMini(g, color) {
+  const u = Math.max(0, Math.min(100, g.util_pct || 0));
+  const m = Math.max(0, Math.min(100, g.mem_pct || 0));
+  const usedGb = g.mem_used_mib != null ? (g.mem_used_mib / 1024).toFixed(1) : '—';
+  const totGb = g.mem_total_mib != null ? (g.mem_total_mib / 1024).toFixed(0) : '—';
+  const nm = g.short_name || (g.gpu_name || 'GPU').replace(/^NVIDIA\s+(GeForce\s+)?/i, '');
+  return `<div class="gpu-mini">
+    <div class="gpu-mini-top">
+      <span>GPU ${g.index} &middot; <span style="color:var(--muted);font-weight:500">${esc(nm)}</span></span>
+      <span style="color:${u >= 25 ? 'var(--emerald)' : 'var(--text-2)'}">${esc(g.util_str || Math.round(u) + '%')}</span>
+    </div>
+    <div class="mini-bar-row">
+      <span style="min-width:28px">Util</span>
+      <div class="bar-track"><div class="bar-fill" style="width:${u}%;background:${color}"></div></div>
+      <span style="min-width:34px;text-align:right">${g.temp_c != null ? Math.round(g.temp_c) + '°C' : '—'}</span>
+    </div>
+    <div class="mini-bar-row" style="margin-bottom:0">
+      <span style="min-width:28px">RAM</span>
+      <div class="bar-track"><div class="bar-fill" style="width:${m}%;background:var(--violet)"></div></div>
+      <span style="min-width:72px;text-align:right">${usedGb}/${totGb}G${g.power_w != null ? ' · ' + Math.round(g.power_w) + 'W' : ''}</span>
+    </div>
+  </div>`;
 }
 
-function renderChinchilla125mCharts(ch) {
-  const strip = document.getElementById('c125-curve-strip');
-  const badge = document.getElementById('c125-live-badge');
-  if (!ch || !ch.active) {
-    renderInteractiveChart('chart-c125-loss', 'tip-c125-loss', { series: [] });
-    renderInteractiveChart('chart-c125-ppl', 'tip-c125-ppl', { series: [] });
+function renderColabNodeMini(node, color) {
+  const hasGpu = node.util_pct != null || node.mem_pct != null;
+  const runShort = (node.run_id || node.session_name || 'Cloud').replace(/^w(\d+)_([A-Za-z0-9]+)_.*$/, 'w$1_$2');
+  const rawGpuShort = node.short_name || (node.host || 'GPU').replace(/^(?:Colab|RunPod)\s+/i, '');
+  const gpuShort = rawGpuShort.replace(/\s+Blackwell\s+Server\s+Edition/i, ' (Blackwell)').replace(/\s+80GB\s+HBM3/i, '');
+  if (hasGpu) {
+    const u = Math.max(0, Math.min(100, node.util_pct || 0));
+    const m = Math.max(0, Math.min(100, node.mem_pct || 0));
+    const usedGb = node.mem_used_mib != null ? (node.mem_used_mib / 1024).toFixed(1) : '—';
+    const totGb = node.mem_total_mib != null ? (node.mem_total_mib / 1024).toFixed(0) : '—';
+    return `<div class="gpu-mini">
+      <div class="gpu-mini-top">
+        <span>${esc(runShort)} &middot; <span style="color:var(--muted);font-weight:500">${esc(gpuShort)}</span></span>
+        <span style="color:${u >= 25 ? 'var(--emerald)' : 'var(--text-2)'}">${esc(node.util_str || Math.round(u) + '%')}</span>
+      </div>
+      <div class="mini-bar-row">
+        <span style="min-width:28px">Util</span>
+        <div class="bar-track"><div class="bar-fill" style="width:${u}%;background:${color}"></div></div>
+        <span style="min-width:34px;text-align:right">${node.temp_c != null ? Math.round(node.temp_c) + '°C' : (node.progress_pct != null ? Math.round(node.progress_pct) + '%' : '—')}</span>
+      </div>
+      <div class="mini-bar-row" style="margin-bottom:0">
+        <span style="min-width:28px">RAM</span>
+        <div class="bar-track"><div class="bar-fill" style="width:${m}%;background:var(--violet)"></div></div>
+        <span style="min-width:72px;text-align:right">${usedGb}/${totGb}G${node.power_w != null ? ' · ' + Math.round(node.power_w) + 'W' : ''}</span>
+      </div>
+    </div>`;
+  }
+  const pct = Math.max(0, Math.min(100, node.progress_pct || 0));
+  const ph = (node.phase || node.state || 'running').toUpperCase();
+  const tps = node.tok_per_sec != null ? `${(node.tok_per_sec / 1000).toFixed(1)}k tok/s` : '';
+  return `<div class="gpu-mini">
+    <div class="gpu-mini-top">
+      <span>${esc(runShort)} &middot; <span style="color:var(--muted);font-weight:500">${esc(gpuShort)}</span></span>
+      <span style="color:var(--emerald)">${esc(ph)}</span>
+    </div>
+    <div class="mini-bar-row" style="margin-bottom:0">
+      <span style="min-width:28px">Prog</span>
+      <div class="bar-track"><div class="bar-fill" style="width:${Math.max(pct, 3)}%;background:${color}"></div></div>
+      <span style="min-width:72px;text-align:right">${pct.toFixed(1)}%${tps ? ' · ' + tps : ''}</span>
+    </div>
+  </div>`;
+}
+
+async function pollFleet() {
+  try {
+    const r = await fetch('/api/status');
+    const d = await r.json();
+    const rg = d.remote_gpu || {};
+    const lg = d.local_gpu || {};
+    const fl = d.fleet || {};
+    const sessions = fl.sessions || [];
+    const colabW1 = d.colab_wave1_nodes || [];
+    REMOTE_LOG_FALLBACK = rg.log_tail || '';
+
+    const sig = JSON.stringify([
+      rg.enabled, rg.available, rg.label, rg.gpus, rg.aggregate, (rg.history || []).length,
+      lg.available, lg.util_pct, lg.mem_used_mib, lg.temp_c, lg.lock_holder,
+      sessions.map(s => [s.name, s.hardware, s.gpu_telemetry]),
+      colabW1.map(n => [n.run_id, n.session_name, n.host, n.state, n.phase, n.util_pct, n.mem_used_mib, n.temp_c, n.power_w, n.progress_pct, n.tok_per_sec, n.cu_per_hr]),
+      fl.balance_units, fl.usage_rate_hr
+    ]);
+    if (sig === lastFleetSig) return;
+    lastFleetSig = sig;
+
+    const rGpus = rg.gpus || [];
+    const rAgg = rg.aggregate || {};
+    const rMaxU = rAgg.max_util_pct || 0;
+    const lShort = (lg.gpu_name || 'Local GPU').replace(/^NVIDIA\s+(GeForce\s+)?/i, '');
+    const lActive = lg.available && ((lg.util_pct || 0) > 15 || !!lg.lock_holder);
+
+    const activeBlocks = [];
+    const idlePills = [];
+
+    // 1. Remote Multi-GPU Server (always shown cleanly when enabled)
+    if (rg.enabled && rg.available && rGpus.length) {
+      const pwr = rAgg.total_power_w != null ? `${Math.round(rAgg.total_power_w)} W` : '';
+      const badgeCls = rMaxU > 5 ? 'pill-ok' : 'pill-idle';
+      const badgeTxt = rMaxU > 5 ? 'ACTIVE' : 'READY';
+      activeBlocks.push(`
+        <div class="fleet-active">
+          <div>
+            <div class="fleet-node-title">${esc(rg.label || 'Remote Multi-GPU')} <span class="pill ${badgeCls}">${badgeTxt}</span></div>
+            <div class="muted mono" style="font-size:11px;margin-top:2px">${pwr}${pwr && rAgg.total_mem_used_mib != null ? ' · ' : ''}${rAgg.total_mem_used_mib != null ? (rAgg.total_mem_used_mib / 1024).toFixed(1) + '/' + (rAgg.total_mem_total_mib / 1024).toFixed(0) + ' GB total' : ''}</div>
+          </div>
+          <div class="gpu-mini-row">
+            ${rGpus.map((g, i) => renderGpuMini(g, i === 0 ? 'var(--emerald)' : 'var(--cyan)')).join('')}
+          </div>
+          ${miniSparkSvg(rg.history, rGpus.length)}
+        </div>`);
+    } else if (rg.enabled) {
+      idlePills.push(`<span class="pill pill-warn">Remote GPU &middot; ${esc(rg.error || 'Connecting...')}</span>`);
+    }
+
+    // 2. Local Workstation GPU (quiet pill when idle; auto-expands if busy)
+    if (lActive) {
+      activeBlocks.push(`
+        <div class="fleet-active">
+          <div class="fleet-node-title">Local ${esc(lShort)} <span class="pill pill-info">ACTIVE</span></div>
+          <div class="gpu-mini-row">${renderGpuMini({ index: 0, gpu_name: lg.gpu_name, short_name: lShort, util_pct: lg.util_pct, util_str: lg.util_str, mem_used_mib: lg.mem_used_mib, mem_total_mib: lg.mem_total_mib, mem_pct: lg.mem_pct, temp_c: lg.temp_c, power_w: lg.power_w }, 'var(--cyan)')}</div>
+        </div>`);
+    } else {
+      const lMem = lg.available ? `${(lg.mem_used_mib / 1024).toFixed(1)}G` : '';
+      idlePills.push(`<span class="pill pill-idle">Local ${esc(lShort)} &middot; Idle${lMem ? ' (' + lMem + ', 0 MB dash)' : ' (0 MB dash)'}</span>`);
+    }
+
+    // 3. Colab Cloud Wave 1 GPUs (reads local live_status.json + deduplicated sessions; auto-collapses when stopped)
+    const seenSess = new Set(colabW1.map(n => String(n.session_name || '').toLowerCase()).filter(Boolean));
+    const mergedColab = colabW1.slice();
+    sessions.forEach(s => {
+      const sn = String(s.name || '').toLowerCase();
+      if (sn && seenSess.has(sn)) return;
+      const g = s.gpu_telemetry || {};
+      mergedColab.push({
+        run_id: s.name,
+        session_name: s.name,
+        host: `Colab ${s.hardware || ''}`.trim(),
+        short_name: g.gpu_name ? g.gpu_name.replace(/^NVIDIA\s+(GeForce\s+)?/i, '') : (s.hardware || 'GPU'),
+        state: 'running',
+        phase: 'active',
+        util_pct: g.util_pct != null ? g.util_pct : null,
+        util_str: g.util || '—',
+        mem_used_mib: g.mem_used_mib != null ? g.mem_used_mib : null,
+        mem_total_mib: g.mem_total_mib != null ? g.mem_total_mib : null,
+        mem_pct: g.mem_pct != null ? g.mem_pct : null,
+        temp_c: g.temp_c != null ? g.temp_c : null,
+        power_w: g.power_w != null ? g.power_w : null,
+      });
+    });
+
+    if (mergedColab.length) {
+      const hasRunPod = mergedColab.some(n => /runpod/i.test(String(n.host || n.session_name || '')));
+      const hasColab = mergedColab.some(n => !/runpod/i.test(String(n.host || n.session_name || '')));
+      const cloudTitle = hasRunPod && !hasColab ? 'RunPod Cloud' : (hasColab && !hasRunPod ? 'Colab Cloud' : 'Cloud GPUs');
+      const cuSum = mergedColab.reduce((acc, n) => acc + (n.cu_per_hr || 0), 0);
+      const rateHr = fl.usage_rate_hr != null && fl.usage_rate_hr > 0 ? fl.usage_rate_hr : (cuSum > 0 ? cuSum : null);
+      const totMemU = mergedColab.reduce((acc, n) => acc + (n.mem_used_mib || 0), 0);
+      const totMemT = mergedColab.reduce((acc, n) => acc + (n.mem_total_mib || 0), 0);
+      const totPwr = mergedColab.reduce((acc, n) => acc + (n.power_w || 0), 0);
+      const cuSub = hasRunPod && !hasColab
+        ? [totPwr > 0 ? `${Math.round(totPwr)} W` : null, totMemT > 0 ? `${(totMemU / 1024).toFixed(0)}/${(totMemT / 1024).toFixed(0)} GB` : null].filter(Boolean).join(' · ')
+        : [rateHr != null ? `${rateHr.toFixed(1)} CU/hr` : null, fl.balance_units != null ? `${fl.balance_units.toFixed(0)} CU left` : null].filter(Boolean).join(' · ');
+      const colabColors = ['var(--emerald)', 'var(--cyan)', 'var(--violet)', 'var(--amber)'];
+      activeBlocks.push(`
+        <div class="fleet-active">
+          <div>
+            <div class="fleet-node-title">${cloudTitle} (${mergedColab.length} GPU${mergedColab.length > 1 ? 's' : ''}) <span class="pill pill-ok">LIVE</span></div>
+            ${cuSub ? `<div class="muted mono" style="font-size:11px;margin-top:2px">${esc(cuSub)}</div>` : ''}
+          </div>
+          <div class="gpu-mini-row">
+            ${mergedColab.map((n, i) => renderColabNodeMini(n, colabColors[i % colabColors.length])).join('')}
+          </div>
+        </div>`);
+      if (hasRunPod && !hasColab) {
+        const cu = fl.balance_units != null ? ` · ${fl.balance_units.toFixed(0)} CU` : '';
+        idlePills.push(`<span class="pill pill-idle">Colab &middot; Stopped (0 CU/hr${cu})</span>`);
+      }
+    } else {
+      const cu = fl.balance_units != null ? ` · ${fl.balance_units.toFixed(0)} CU` : '';
+      idlePills.push(`<span class="pill pill-idle">Colab &middot; Stopped (0 CU/hr${cu})</span>`);
+    }
+
+    safeUpdateDom(() => {
+      const strip = document.getElementById('fleet-strip');
+      if (strip) {
+        strip.innerHTML = (activeBlocks.join('') || '<span class="muted">No active GPU jobs right now</span>') +
+          (idlePills.length ? `<div class="fleet-idle-pills">${idlePills.join('')}</div>` : '');
+      }
+    });
+  } catch (e) {}
+}
+
+/* =================================================================== */
+/* TABS 1 & 2: BABYLM 2026 LIVE RUN + WAVE 1 SWITCHER + LEADERBOARD    */
+/* =================================================================== */
+function selectBabyLMRun(runId) {
+  selectedBabyLMRun = runId || '';
+  lsSet('lrt_babylm_selected_run', selectedBabyLMRun);
+  lastBabyLMSig = '';
+  pollBabyLM();
+}
+
+function setBabyLMChartMode(mode) {
+  babyLMChartMode = mode;
+  lsSet('lrt_babylm_chart_mode', mode);
+  document.getElementById('blm-mode-main').classList.toggle('active', mode === 'main');
+  document.getElementById('blm-mode-depth').classList.toggle('active', mode === 'depth');
+  if (BABYLM_DATA) safeUpdateDom(() => renderBabyLMChart(BABYLM_DATA));
+}
+
+function fmtBestDevCompact(r) {
+  if (!r) return '';
+  if (r.best_dev_word_ppl != null) return `wPPL ${Number(r.best_dev_word_ppl).toFixed(1)}`;
+  if (r.best_dev_ppl != null) return `PPL ${Number(r.best_dev_ppl).toFixed(1)}`;
+  return '';
+}
+
+function renderWave1Switcher(d) {
+  const hostEl = document.getElementById('wave1-run-switcher');
+  if (!hostEl) return;
+  const runs = d.runs || [];
+  if (!runs.length) {
+    hostEl.innerHTML = '';
+    return;
+  }
+  const selId = d.selected_run_id || '';
+  hostEl.innerHTML = runs.map(r => {
+    const isSel = r.run_id === selId;
+    const st = r.status || 'queued';
+    const pctTxt = r.words_exposed > 0 || r.progress_pct > 0 ? `${Number(r.progress_pct || 0).toFixed(r.progress_pct >= 99.5 ? 0 : 1)}%` : (st === 'queued' ? 'queued' : '0%');
+    const metricBits = [pctTxt];
+    if (r.nlp_average != null) {
+      metricBits.push(`NLP ${Number(r.nlp_average).toFixed(2)}`);
+    } else if (r.zs_6task_avg != null) {
+      metricBits.push(`ZS ${Number(r.zs_6task_avg).toFixed(1)}`);
+    } else {
+      const devStr = fmtBestDevCompact(r);
+      if (devStr) metricBits.push(devStr);
+    }
+    const tip = `${r.label} | ${r.host} | ${r.phase || st}${r.best_bpb != null ? ' | BPB ' + Number(r.best_bpb).toFixed(3) : ''}`;
+    return `<button class="run-pill ${isSel ? 'active' : ''} ${r.is_baseline ? 'baseline' : ''}" title="${esc(tip)}" onclick="selectBabyLMRun('${esc(r.run_id)}')">
+      <span class="run-dot ${esc(st)}"></span>
+      <span>${esc(r.short_label || r.run_id)}</span>
+      <span class="run-pill-meta">${esc(metricBits.join(' · '))}</span>
+    </button>`;
+  }).join('');
+}
+
+function renderBabyLMChart(d) {
+  const curves = (d && d.curves) ? d.curves : [];
+  const run = (d && d.run) ? d.run : {};
+  const leg = document.getElementById('live-blm-chart-leg');
+  if (babyLMChartMode === 'depth') {
+    const hasWordPpl = curves.some(c => c.dev_word_ppl_by_T && Object.keys(c.dev_word_ppl_by_T).length > 0);
+    const mapKey = hasWordPpl ? 'dev_word_ppl_by_T' : 'dev_ppl_by_T';
+    const unitLbl = hasWordPpl ? 'wPPL' : 'PPL';
+    const tSpecs = [
+      { k: '1', name: 'T=1', color: '#94a3b8' },
+      { k: '2', name: 'T=2', color: '#38bdf8' },
+      { k: '3', name: 'T=3', color: '#34d399' },
+      { k: '4', name: 'T=4', color: '#a78bfa' },
+      { k: '6', name: 'T=6', color: '#2dd4bf' },
+      { k: '8', name: 'T=8', color: '#10b981' },
+      { k: '10', name: 'T=10', color: '#fb923c' },
+      { k: '12', name: 'T=12', color: '#f472b6' },
+      { k: '16', name: 'T=16', color: '#fbbf24' },
+    ];
+    const series = tSpecs.map(ts => ({
+      name: ts.name,
+      color: ts.color,
+      width: ts.k === '8' || ts.k === '16' ? 2.5 : 1.9,
+      points: curves
+        .filter(c => c[mapKey] && c[mapKey][ts.k] != null)
+        .map(c => ({ x: c.words_exposed > 0 ? c.words_exposed / 1e6 : c.step, y: c[mapKey][ts.k], meta: c })),
+    })).filter(s => s.points.length);
+
+    if (leg) {
+      leg.innerHTML = series.length
+        ? series.map(s => `<span class="leg-item"><span class="leg-dot" style="background:${s.color}"></span>${s.name} Dev ${unitLbl}</span>`).join('')
+        : `<span class="muted">BabyLM-dev ${hasWordPpl ? 'Word-PPL' : 'PPL'} across silent thinking depths T = 1..16</span>`;
+    }
+    const useWords = curves.some(c => (c.words_exposed || 0) > 0);
+    renderInteractiveChart('chart-babylm-live', 'tip-babylm-live', {
+      width: 1120, height: 270,
+      xLabel: useWords ? 'Words Exposed (Millions — Hard Cap 100M)' : 'Training Step',
+      xFmt: v => useWords ? `${v.toFixed(1)}M` : fmtStepK(v),
+      xTipFmt: (x, m) => m ? `Step ${m.step.toLocaleString()} · ${(m.words_exposed / 1e6).toFixed(2)}M words` : `${x}`,
+      valFmt: v => `${v.toFixed(2)} ${unitLbl}`,
+      emptyText: `Waiting for first BabyLM-dev multi-depth eval for ${run.short_label || 'selected run'} (T = 1..16)...`,
+      series,
+    });
     return;
   }
 
-  const lt = ch.latest || {};
-  const mKeys = Object.keys(ch.models || {});
-  const bothDone = mKeys.includes('hyper_delta_v23') && mKeys.includes('gpt2_125m') && (ch.models.hyper_delta_v23.latest.tokens_m >= 995) && (ch.models.gpt2_125m.latest.tokens_m >= 995);
-  if (bothDone) {
-    badge.textContent = 'AUDITED · 1.0B ISO-TOKEN COMPLETE (HD 28.18 vs GPT-2 31.48 PPL — 20/20 WINS)';
-    badge.className = 'badge b-pass';
-  } else {
-    badge.textContent = lt.tok_per_sec ? `LIVE · ${(lt.tok_per_sec / 1000).toFixed(1)}k tok/s` : 'LIVE STREAMING';
-    badge.className = 'badge b-pass';
-  }
+  const useWords = curves.some(c => (c.words_exposed || 0) > 0);
+  const trPts = curves.filter(c => c.train_loss != null).map(c => ({ x: useWords ? c.words_exposed / 1e6 : c.step, y: c.train_loss, meta: c }));
+  const pplPts = curves.filter(c => (c.best_dev_word_ppl != null || c.best_dev_ppl != null)).map(c => ({
+    x: useWords ? c.words_exposed / 1e6 : c.step,
+    y: c.best_dev_word_ppl != null ? c.best_dev_word_ppl : c.best_dev_ppl,
+    meta: c,
+  }));
+  const showSeries = [];
+  if (trPts.length) showSeries.push({ name: 'Train Loss', color: '#38bdf8', width: 2.3, points: trPts });
+  if (pplPts.length && !trPts.length) showSeries.push({ name: 'Best-T Dev PPL', color: '#34d399', width: 2.5, points: pplPts });
 
-  // Update KPI #2 cleanly to show 125M Chinchilla summary!
-  const lblEl = document.getElementById('kpi-run-lbl');
-  const stepEl = document.getElementById('kpi-sota-step');
-  const subEl = document.getElementById('kpi-sota-sub');
-  if (bothDone) {
-    const hdL = ch.models.hyper_delta_v23.latest;
-    const gpL = ch.models.gpt2_125m.latest;
-    if (lblEl) lblEl.textContent = '1.0B Chinchilla Head-to-Head (Done)';
-    if (stepEl) stepEl.textContent = `HD ${hdL.best_val_ppl} vs GPT-2 ${gpL.best_val_ppl} PPL`;
-    if (subEl) subEl.textContent = '20/20 id_val wins · OOD-8K 29.36 vs 114.93 (3.91×) · lm-eval 40.85% vs 40.12%';
-  } else {
-    if (lblEl) lblEl.textContent = `${lt.model || 'HyperDelta-125M'} (1.0B Live)`;
-    if (stepEl) stepEl.textContent = `${lt.tokens_m != null ? lt.tokens_m.toFixed(1) : '0'}M / ${lt.target_m ? Math.round(lt.target_m) : 1000}M tok`;
-    if (subEl) {
+  const bestBits = [];
+  if (run.best_dev_word_ppl != null) bestBits.push(`wPPL ${Number(run.best_dev_word_ppl).toFixed(2)}`);
+  if (run.best_dev_ppl != null) bestBits.push(`tokPPL ${Number(run.best_dev_ppl).toFixed(2)}`);
+  if (run.best_bpb != null) bestBits.push(`BPB ${Number(run.best_bpb).toFixed(3)}`);
+  if (leg) {
+    leg.innerHTML = `<span class="leg-item"><span class="leg-dot" style="background:#38bdf8"></span>${esc(run.short_label || 'Run')} Train Loss</span>` +
+      (bestBits.length
+        ? `<span class="pill pill-ok">Best Dev: ${esc(bestBits.join(' · '))}${run.best_T ? ' (T=' + run.best_T + ')' : ''}</span>`
+        : `<span class="muted">Switch toggle to view Dev PPL by T=1..16</span>`);
+  }
+  renderInteractiveChart('chart-babylm-live', 'tip-babylm-live', {
+    width: 1120, height: 270,
+    xLabel: useWords ? 'Words Exposed (Millions — Hard Cap 100M)' : 'Training Step',
+    xFmt: v => useWords ? `${v.toFixed(1)}M` : fmtStepK(v),
+    xTipFmt: (x, m) => m ? `Step ${m.step.toLocaleString()} · ${(m.words_exposed / 1e6).toFixed(2)}M words (Ep ${m.epoch})` : `${x}`,
+    extraTip: m => {
+      if (!m) return '';
       const bits = [];
-      if (lt.train_loss != null) bits.push(`tr=${lt.train_loss.toFixed(3)}`);
-      if (lt.val_ppl != null) bits.push(`val_ppl=${lt.val_ppl.toFixed(2)}`);
-      if (lt.tok_per_sec) bits.push(`${(lt.tok_per_sec / 1000).toFixed(1)}k tok/s`);
-      if (lt.eta_min != null) bits.push(`ETA ${fmtEta(lt.eta_min)}`);
-      subEl.textContent = bits.join(' · ') || 'streaming...';
+      if (m.best_dev_word_ppl != null) bits.push(`wPPL <b>${m.best_dev_word_ppl.toFixed(2)}</b>`);
+      if (m.best_dev_ppl != null) bits.push(`tokPPL <b>${m.best_dev_ppl.toFixed(2)}</b>`);
+      if (m.best_bpb != null) bits.push(`BPB <b>${m.best_bpb.toFixed(3)}</b>`);
+      return bits.length ? `<div style="margin-top:3px;color:var(--emerald)">Best Dev: ${bits.join(' · ')}</div>` : '';
+    },
+    valFmt: v => v.toFixed(4),
+    emptyText: `Waiting for first training step on ${run.short_label || 'selected run'} (${run.host || 'Colab'}) — streams automatically every 5s.`,
+    series: showSeries,
+  });
+}
+
+const GLUE_SUBTASK_META = [
+  ['rte', 'RTE'],
+  ['wsc', 'WSC'],
+  ['mrpc', 'MRPC'],
+  ['boolq', 'BoolQ'],
+  ['multirc', 'MultiRC'],
+  ['qqp', 'QQP'],
+  ['mnli', 'MNLI'],
+];
+
+function buildGlueSubtasksHtml(ev, compactTitle) {
+  const gs = (ev && ev.glue_subtasks) ? ev.glue_subtasks : {};
+  const act = new Set((ev && ev.active_tasks ? ev.active_tasks : []).map(x => String(x).toLowerCase()));
+  const det = (ev && ev.active_task_details) ? ev.active_task_details : {};
+  const doneCount = GLUE_SUBTASK_META.filter(([k]) => gs[k] != null).length;
+  let fracSum = doneCount;
+  const liveScoreVals = [];
+  GLUE_SUBTASK_META.forEach(([k]) => {
+    if (gs[k] != null) {
+      liveScoreVals.push(Number(gs[k]));
+    } else if (act.has(k) && det[k]) {
+      const p = Number(det[k].pct);
+      if (isFinite(p) && p > 0) fracSum += Math.min(1, p / 100);
+      const sc = det[k].best_score != null ? det[k].best_score : det[k].last_score;
+      if (sc != null && isFinite(Number(sc))) {
+        const sv = Number(sc);
+        liveScoreVals.push(sv <= 1.05 ? sv * 100 : sv);
+      }
+    }
+  });
+  const pct = Math.round((fracSum / GLUE_SUBTASK_META.length) * 100);
+  const hasActive = act.size > 0;
+  const liveAvg = (ev && ev.live_glue_avg != null)
+    ? Number(ev.live_glue_avg)
+    : (liveScoreVals.length ? liveScoreVals.reduce((a, b) => a + b, 0) / liveScoreVals.length : null);
+  const avgTxt = liveAvg != null
+    ? (doneCount === 7 ? ` · Final Avg: ${liveAvg.toFixed(2)}%` : ` · ~${liveAvg.toFixed(1)}* (${hasActive ? 'live' : 'partial'}, ${liveScoreVals.length}/7)`)
+    : '';
+  const tiles = GLUE_SUBTASK_META.map(([k, lbl]) => {
+    const v = gs[k];
+    const isAct = act.has(k);
+    const dInfo = det[k] || null;
+    if (v != null) {
+      return `<div class="glue-tile done"><span class="glue-k"><span>${lbl}</span><span style="color:var(--emerald)">DONE</span></span><span class="glue-v" style="color:var(--emerald)">${Number(v).toFixed(1)}%</span></div>`;
+    }
+    if (isAct) {
+      const pctNum = (dInfo && dInfo.pct != null && isFinite(Number(dInfo.pct))) ? Math.max(0, Math.min(100, Math.round(Number(dInfo.pct)))) : null;
+      const epTxt = (dInfo && dInfo.epoch != null && dInfo.total_epochs != null)
+        ? `ep ${dInfo.epoch}/${dInfo.total_epochs}${pctNum != null ? ' (' + pctNum + '%)' : ''}`
+        : (pctNum != null ? `${pctNum}%` : 'Running');
+      const scRaw = dInfo ? (dInfo.best_score != null ? dInfo.best_score : dInfo.last_score) : null;
+      const scNum = (scRaw != null && isFinite(Number(scRaw))) ? (Number(scRaw) <= 1.05 ? Number(scRaw) * 100 : Number(scRaw)) : null;
+      const valHtml = scNum != null
+        ? `<span class="glue-v" style="color:var(--cyan)">${scNum.toFixed(1)}%<span class="muted" style="font-size:10px;font-weight:500"> live</span></span>`
+        : `<span class="glue-v" style="color:var(--cyan);font-size:12px">Running</span>`;
+      const miniBar = pctNum != null
+        ? `<div class="bar-track" style="height:4px;margin-top:3px"><div class="bar-fill" style="width:${Math.max(4, pctNum)}%;background:var(--cyan)"></div></div>`
+        : '';
+      return `<div class="glue-tile active">
+        <span class="glue-k"><span>${lbl}${dInfo && dInfo.gpu != null ? ' · G' + dInfo.gpu : ''}</span><span class="glue-live-badge"><span class="glue-live-dot"></span>LIVE</span></span>
+        ${valHtml}
+        <span class="glue-sub">${esc(epTxt)}${dInfo && dInfo.eta ? ' · ' + esc(dInfo.eta) : ''}</span>
+        ${miniBar}
+      </div>`;
+    }
+    return `<div class="glue-tile"><span class="glue-k">${lbl}</span><span class="glue-v" style="color:var(--muted);font-size:12px">Queued</span></div>`;
+  }).join('');
+  return `
+    <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px">
+      <span style="font-size:12.5px;font-weight:700">${esc(compactTitle)}</span>
+      <span class="mono" style="font-size:11.5px;color:${hasActive ? 'var(--cyan)' : 'var(--muted)'}">${doneCount} / 7 done${hasActive ? ' · ' + act.size + ' running' : ''}${avgTxt}</span>
+    </div>
+    <div class="prog-track" style="height:7px;margin-bottom:0"><div class="prog-fill" style="width:${Math.max(pct, hasActive ? 6 : 4)}%"></div></div>
+    <div class="glue-grid">${tiles}</div>`;
+}
+
+function renderBabyLM(d) {
+  const run = d.run || {};
+  const ev = d.eval || {};
+  const refs = d.leaderboard_refs || [];
+  const runs = d.runs || [];
+  const bestW1 = d.best_wave1_run || null;
+  const w1Runs = runs.filter(r => !r.is_baseline);
+
+  // --- Tab 1: Active Job Card + Wave 1 Switcher ---
+  renderWave1Switcher(d);
+
+  const evalLbl = ev.eval_stage_label || 'EVALUATING (babylm-eval)';
+  const stMap = {
+    training:   ['TRAINING LIVE', 'pill-ok'],
+    evaluating: [evalLbl, 'pill-info'],
+    complete:   [run.is_baseline ? 'BASELINE · ARCHIVED' : 'COMPLETE', run.is_baseline ? 'pill-info' : 'pill-ok'],
+    queued:     ['QUEUED', 'pill-idle'],
+    stopped:    ['STOPPED', 'pill-warn'],
+    error:      ['ERROR', 'pill-warn'],
+    idle:       ['IDLE — WAITING FOR LAUNCH', 'pill-idle'],
+  };
+  const [stTxt, stCls] = stMap[d.status] || stMap.idle;
+  const stEl = document.getElementById('live-blm-status');
+  if (stEl) { stEl.textContent = stTxt; stEl.className = 'pill ' + stCls; }
+
+  const pTxt = run.params_m != null ? `${Number(run.params_m).toFixed(1)}M params · ` : '';
+  const tokName = (run.vocab_size || 32768) >= 30000 ? '32K Unigram' : `${Math.round((run.vocab_size || 16384) / 1024)}K BPE`;
+  document.getElementById('live-blm-sub').textContent =
+    `${run.label || run.model_name || 'HyperDelta-RT v2.4'} · ${pTxt}${tokName} · ${run.optimizer || 'AdaMuon + AdamW'} · ≤${Math.round((run.max_words || 1e8) / 1e6)}M Word Cap`;
+
+  const words = run.words_exposed || 0;
+  const maxW = run.max_words || 100000000;
+  const pct = Math.max(0, Math.min(100, run.progress_pct || 0));
+  document.getElementById('live-blm-words').textContent = `${words.toLocaleString()} / ${maxW.toLocaleString()} (${pct.toFixed(1)}%)`;
+  document.getElementById('live-blm-bar').style.width = `${pct}%`;
+
+  const hostEl = document.getElementById('live-blm-host');
+  if (hostEl) hostEl.textContent = run.host || '—';
+  document.getElementById('live-blm-epoch').textContent = `${(run.epoch || 0).toFixed(2)} / ${run.max_epochs || 10}`;
+  document.getElementById('live-blm-step').textContent = run.step > 0 ? (run.max_steps ? `${run.step.toLocaleString()} / ${run.max_steps.toLocaleString()}` : run.step.toLocaleString()) : '—';
+  document.getElementById('live-blm-speed').textContent = run.tok_per_sec != null ? `${(run.tok_per_sec / 1000).toFixed(1)}k tok/s` : '—';
+  const bestDevEl = document.getElementById('live-blm-bestdev');
+  if (bestDevEl) {
+    if (run.best_dev_word_ppl != null) {
+      bestDevEl.textContent = `${Number(run.best_dev_word_ppl).toFixed(1)} wPPL${run.best_T ? ' (T' + run.best_T + ')' : ''}`;
+    } else if (run.best_dev_ppl != null) {
+      bestDevEl.textContent = `${Number(run.best_dev_ppl).toFixed(2)} PPL${run.best_T ? ' (T' + run.best_T + ')' : ''}`;
+    } else {
+      bestDevEl.textContent = '—';
+    }
+  }
+  document.getElementById('live-blm-eta').textContent = d.status === 'evaluating' ? 'Eval running' : (d.status === 'complete' ? 'Done' : fmtEtaSec(run.eta_sec));
+
+  // Live (Super)GLUE Fine-Tune Progress Grid on Tab 1 whenever evaluating
+  const liveGlueEl = document.getElementById('live-glue-box');
+  if (liveGlueEl) {
+    if (d.status === 'evaluating') {
+      liveGlueEl.style.display = 'block';
+      liveGlueEl.innerHTML = buildGlueSubtasksHtml(ev, `Official (Super)GLUE Fine-Tuning Progress — ${run.short_label || run.run_id}`);
+    } else {
+      liveGlueEl.style.display = 'none';
     }
   }
 
-  if (bothDone) {
-    const hdL = ch.models.hyper_delta_v23.latest;
-    const gpL = ch.models.gpt2_125m.latest;
-    strip.innerHTML = `
-      <span class="badge b-pass">1.00B ISO-TOKEN AUDITED (0 VIOLATIONS)</span>
-      <span class="badge b-pass">HyperDelta-125M Best Val PPL: ${hdL.best_val_ppl} (20/20 wins!)</span>
-      <span class="badge b-warn">GPT-2-125M Best Val PPL: ${gpL.best_val_ppl}</span>
-      <span class="badge b-info">OOD-8192 (4×): 29.36 vs 114.93 (3.91× lower!)</span>
-      <span class="badge b-vio">lm-eval 5-Task Avg: 40.85% (T=16) vs 40.12% GPT-2</span>
-      <span class="sub">${hdL.n_points} HD pts + ${gpL.n_points} GPT-2 pts overlaid</span>`;
+  renderBabyLMChart(d);
+  renderOverlayChart(d);
+
+  const logTitleEl = document.getElementById('live-log-title');
+  if (logTitleEl) logTitleEl.textContent = `${d.status === 'evaluating' ? 'Raw Eval Log' : 'Raw Training Log'} — ${run.short_label || run.run_id || 'BabyLM'}`;
+  const logTxt = (ev.finetune_log_tail && d.status === 'evaluating')
+    ? ev.finetune_log_tail
+    : (d.log_tail || REMOTE_LOG_FALLBACK || '(Waiting for BabyLM 2026 training log...)');
+  updateTermSmart(document.getElementById('live-log-term'), logTxt);
+  const logLines = String(logTxt).trim().split('\n').filter(Boolean);
+  const preview = document.getElementById('live-log-preview');
+  if (preview) preview.textContent = logLines.length ? logLines[logLines.length - 1].slice(0, 95) : 'Collapsed — click to expand';
+
+  // --- Tab 2: BabyLM 2026 Leaderboard Track (Best Run Highlight + Side-by-Side Comparison) ---
+  const heroRun = bestW1 || runs.find(r => r.is_baseline) || run;
+  const heroIsW1 = !!(bestW1 && !bestW1.is_baseline);
+  const heroLblEl = document.getElementById('blm-hero-nlp-lbl');
+  if (heroLblEl) heroLblEl.textContent = heroIsW1 ? `Best Run (${bestW1.short_label})` : 'NLP Average (Run #1)';
+
+  if (heroRun && heroRun.nlp_average != null) {
+    document.getElementById('blm-hero-nlp').textContent = Number(heroRun.nlp_average).toFixed(2);
+    document.getElementById('blm-hero-rank').textContent = heroRun.projected_rank != null
+      ? `Projected #${heroRun.projected_rank} / 138 · ${heroRun.host || ''}`
+      : 'Official 7-Task NLP Average';
+  } else if (heroRun && heroRun.zs_6task_avg != null) {
+    document.getElementById('blm-hero-nlp').textContent = `${Number(heroRun.zs_6task_avg).toFixed(2)} ZS`;
+    document.getElementById('blm-hero-rank').textContent = `6-Task Zero-Shot Mean · awaiting (Super)GLUE`;
+  } else if (heroIsW1) {
+    document.getElementById('blm-hero-nlp').textContent = `${Number(bestW1.progress_pct || 0).toFixed(1)}%`;
+    document.getElementById('blm-hero-rank').textContent = `${bestW1.phase || bestW1.status} on ${bestW1.host} · awaiting eval`;
   } else {
-    strip.innerHTML = `
-      <span class="badge b-pass">${esc(lt.model || 'HyperDelta-125M')}</span>
-      <span class="badge b-vio">Step ${(lt.step || 0).toLocaleString()} / ${(lt.max_steps || 0).toLocaleString()} (${lt.tokens_m != null ? lt.tokens_m.toFixed(1) : '0'}M / ${Math.round(lt.target_m || 1000)}M tok)</span>
-      <span class="badge b-info">Train Loss: ${lt.train_loss != null ? lt.train_loss.toFixed(4) : '—'}</span>
-      <span class="badge b-pass">Val Loss: ${lt.val_loss != null ? lt.val_loss.toFixed(4) : 'pending eval'}</span>
-      <span class="badge b-pass">Val PPL: ${lt.val_ppl != null ? lt.val_ppl.toFixed(2) : 'pending eval'}${lt.best_val_ppl != null ? ' (Best ' + lt.best_val_ppl.toFixed(2) + ')' : ''}</span>
-      ${lt.tok_per_sec ? `<span class="badge b-warn">${(lt.tok_per_sec / 1000).toFixed(1)}k tok/s${lt.eta_min != null ? ' · ETA ' + fmtEta(lt.eta_min) : ''}</span>` : ''}
-      ${lt.vram_gb != null ? `<span class="sub">${lt.vram_gb} GB alloc · ${lt.n_points} pts</span>` : ''}`;
+    document.getElementById('blm-hero-nlp').textContent = 'Pending';
+    document.getElementById('blm-hero-rank').textContent = 'Official Strict-Small (138 live entries)';
   }
 
-  const models = ch.models || {};
-  const lossSeries = [];
-  const pplSeries = [];
-  for (const spec of [
-    { key: 'hyper_delta_v23', name: 'HyperDelta-125M', cTr: '#38bdf8', cVa: '#34d399' },
-    { key: 'gpt2_125m', name: 'GPT-2 125M', cTr: '#fb7185', cVa: '#fbbf24' },
-  ]) {
-    const m = models[spec.key];
-    if (!m || !m.points) continue;
-    const trPts = m.points.filter(p => p.train_loss != null).map(p => ({ x: p.x, y: p.train_loss, meta: p }));
-    const vaPts = m.points.filter(p => p.val_loss != null).map(p => ({ x: p.x, y: p.val_loss, meta: p }));
-    const ppPts = m.points.filter(p => p.val_ppl != null).map(p => ({ x: p.x, y: p.val_ppl, meta: p }));
-    if (vaPts.length) lossSeries.push({ name: `${spec.name} Val Loss`, color: spec.cVa, width: 2.6, points: vaPts });
-    if (trPts.length) lossSeries.push({ name: `${spec.name} Train Loss`, color: spec.cTr, width: 2.0, dashed: vaPts.length > 0, points: trPts });
-    if (ppPts.length) pplSeries.push({ name: `${spec.name} Val PPL`, color: spec.cVa, width: 2.6, points: ppPts });
+  const heroT = (heroRun && heroRun.eval_subtasks && heroRun.eval_subtasks.eval_T) || (heroRun && heroRun.best_T);
+  document.getElementById('blm-hero-t').textContent = heroT ? `T = ${heroT}` : '—';
+  const heroPplParts = [];
+  if (heroRun && heroRun.best_dev_word_ppl != null) heroPplParts.push(`wPPL ${Number(heroRun.best_dev_word_ppl).toFixed(1)}`);
+  if (heroRun && heroRun.best_bpb != null) heroPplParts.push(`BPB ${Number(heroRun.best_bpb).toFixed(3)}`);
+  if (heroRun && heroRun.best_dev_ppl != null && !heroPplParts.length) heroPplParts.push(`Dev PPL ${Number(heroRun.best_dev_ppl).toFixed(2)}`);
+  document.getElementById('blm-hero-ppl').textContent = heroPplParts.length ? `Best BabyLM-dev: ${heroPplParts.join(' · ')}` : 'Selected strictly on BabyLM-dev';
+
+  const w1ActiveCnt = w1Runs.filter(r => r.status === 'training' || r.status === 'evaluating').length;
+  const w1DoneCnt = w1Runs.filter(r => r.status === 'complete').length;
+  if (w1Runs.length) {
+    document.getElementById('blm-hero-words').textContent = `${w1ActiveCnt} Live · ${w1DoneCnt}/${w1Runs.length} Done`;
+    const bestW1W = bestW1 ? `${((bestW1.words_exposed || 0) / 1e6).toFixed(1)}M / 100M (${bestW1.short_label})` : 'Legal Cap ≤100M words';
+    document.getElementById('blm-hero-cap').textContent = bestW1W;
+  } else {
+    document.getElementById('blm-hero-words').textContent = `${(words / 1e6).toFixed(1)}M / ${(maxW / 1e6).toFixed(0)}M`;
+    document.getElementById('blm-hero-cap').textContent = run.legal_cap_ok === false ? 'CAP EXCEEDED' : 'Legal Cap OK (≤100M words)';
   }
 
-  const xTipFmt = (x, m) => `${x.toFixed(1)}M Tokens${m && m.step ? ' (Step ' + m.step.toLocaleString() + ')' : ''}`;
-  const extraTip = m => {
-    if (!m) return '';
-    const bits = [];
-    if (m.val_bpb != null) bits.push(`bpb=${m.val_bpb.toFixed(3)}`);
-    if (m.tok_per_sec != null) bits.push(`${(m.tok_per_sec / 1000).toFixed(1)}k tok/s`);
-    if (m.lr != null) bits.push(`lr=${m.lr.toExponential(1)}`);
-    return bits.length ? `<div class="sub" style="margin-top:3px;font-size:10.5px">${esc(bits.join(' · '))}</div>` : '';
-  };
+  const rdVal = heroRun ? heroRun.reading : null;
+  document.getElementById('blm-hero-reading').textContent = rdVal != null ? `${rdVal >= 0 ? '+' : ''}${Number(rdVal).toFixed(2)}` : 'Pending';
+  const rdSubEl = document.getElementById('blm-hero-reading-sub');
+  if (rdSubEl) {
+    const r1Base = runs.find(r => r.is_baseline);
+    rdSubEl.textContent = (heroIsW1 && rdVal == null && r1Base && r1Base.reading != null)
+      ? `Run #1 ref: ${Number(r1Base.reading).toFixed(2)} · target ≥ +5.0`
+      : 'SPR & RT delta % R²';
+  }
 
-  renderInteractiveChart('chart-c125-loss', 'tip-c125-loss', {
-    xLabel: 'Tokens Seen (M) — FineWeb-Edu (L=2048, GPT-2 BPE 50,257)',
-    xFmt: v => `${v.toFixed(0)}M`,
-    xTipFmt,
-    extraTip,
-    valFmt: v => v.toFixed(4),
-    fillFirst: false,
-    series: lossSeries,
+  // Horizontal Leaderboard Bar Chart (highlighting Best Run!)
+  const lbBadge = document.getElementById('blm-lb-badge');
+  if (lbBadge) {
+    if (bestW1 && bestW1.nlp_average != null) {
+      lbBadge.textContent = `BEST (${bestW1.short_label}): ${Number(bestW1.nlp_average).toFixed(2)}`;
+      lbBadge.className = 'pill pill-ok';
+    } else if (bestW1 && bestW1.zs_6task_avg != null) {
+      lbBadge.textContent = `BEST (${bestW1.short_label}): 6-ZS ${Number(bestW1.zs_6task_avg).toFixed(2)}`;
+      lbBadge.className = 'pill pill-info';
+    } else if (bestW1) {
+      lbBadge.textContent = `ACTIVE: ${bestW1.short_label} (${Number(bestW1.progress_pct || 0).toFixed(1)}%)`;
+      lbBadge.className = 'pill pill-info';
+    } else {
+      lbBadge.textContent = 'Waiting for Wave eval...';
+      lbBadge.className = 'pill pill-idle';
+    }
+  }
+
+  const barRows = refs.map(r => ({ ...r, isOurs: false }));
+  if (bestW1 && bestW1.nlp_average != null) {
+    barRows.push({
+      rank: bestW1.projected_rank || '—',
+      name: `Best Run: ${bestW1.short_label} (Ours)`,
+      tag: bestW1.best_T ? `T=${bestW1.best_T}, 0 CoT` : 'v2.5, 0 CoT',
+      nlp_avg: bestW1.nlp_average,
+      isOurs: true,
+    });
+  }
+  barRows.sort((a, b) => b.nlp_avg - a.nlp_avg);
+  const maxScore = Math.max(60, ...barRows.map(x => x.nlp_avg));
+  let barsHtml = barRows.map(row => {
+    const w = Math.max(4, Math.min(100, (row.nlp_avg / maxScore) * 100));
+    const fillCol = row.isOurs ? 'var(--emerald)' : (row.rank <= 3 ? '#64748b' : '#334155');
+    return `<div class="lb-row ${row.isOurs ? 'ours' : ''}">
+      <div class="lb-name">
+        <span class="lb-rank">#${esc(row.rank)}</span>
+        <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(row.name)}</span>
+        <span class="lb-tag">${esc(row.tag || '')}</span>
+      </div>
+      <div class="lb-track"><div class="lb-fill" style="width:${w.toFixed(1)}%;background:${fillCol}"></div></div>
+      <div class="lb-score" style="${row.isOurs ? 'color:var(--emerald)' : ''}">${row.nlp_avg.toFixed(2)}</div>
+    </div>`;
+  }).join('');
+  if (!(bestW1 && bestW1.nlp_average != null)) {
+    const w1Name = bestW1 ? `Best Wave 1: ${bestW1.short_label}` : 'Wave 1 (v2.4 Ours)';
+    const w1Msg = bestW1 && bestW1.zs_6task_avg != null
+      ? `6-Task Zero-Shot Mean: ${Number(bestW1.zs_6task_avg).toFixed(2)} (awaiting 7-task GLUE for official NLP Avg)`
+      : (bestW1
+          ? `${bestW1.phase || bestW1.status} on ${bestW1.host} — ${Number(bestW1.progress_pct || 0).toFixed(1)}% of 100M words${bestW1.best_dev_word_ppl != null ? ' · Best wPPL ' + Number(bestW1.best_dev_word_ppl).toFixed(1) : ''}`
+          : 'Waiting for Wave 1 launch / official babylm-eval results...');
+    barsHtml += `<div class="lb-row ours pending">
+      <div class="lb-name"><span class="lb-rank">—</span><span>${esc(w1Name)}</span></div>
+      <div class="lb-track">${esc(w1Msg)}</div>
+      <div class="lb-score" style="color:${bestW1 && bestW1.zs_6task_avg != null ? 'var(--cyan)' : 'var(--muted)'}">${bestW1 && bestW1.zs_6task_avg != null ? Number(bestW1.zs_6task_avg).toFixed(1) + '*' : '—'}</div>
+    </div>`;
+  }
+  document.getElementById('blm-lb-bars').innerHTML = barsHtml;
+
+  // --- Side-by-Side Comparison Table (Newest Wave w4 -> w3 -> w2 -> w1 on top, then Run #1 Baseline) ---
+  const cmpBadge = document.getElementById('blm-compare-badge');
+  if (cmpBadge) {
+    cmpBadge.textContent = `${w1Runs.length} Runs + Run #1 Baseline`;
+    cmpBadge.className = w1ActiveCnt > 0 ? 'pill pill-ok' : 'pill pill-idle';
+  }
+  const f1 = v => v != null ? Number(v).toFixed(1) : '<span class="muted">—</span>';
+  const f2 = v => v != null ? Number(v).toFixed(2) : '<span class="muted">—</span>';
+  const refByRank = {};
+  refs.forEach(r => { refByRank[r.rank] = r; });
+  const r63 = refByRank[63] || {}, r13 = refByRank[13] || {}, r3 = refByRank[3] || {}, r2 = refByRank[2] || {}, r1 = refByRank[1] || {};
+
+  // Put newest waves (w4 -> w3 -> w2 -> w1) at top, then Run #1 Baseline right above leaderboard refs
+  const cmpRuns = w1Runs.concat(runs.filter(r => r.is_baseline));
+  const bestW1Id = d.best_wave1_run_id || '';
+  const selId = d.selected_run_id || '';
+  const cmpRowsHtml = cmpRuns.map(r => {
+    const t = (r.eval_subtasks && r.eval_subtasks.tasks) ? r.eval_subtasks.tasks : {};
+    const isBestW1 = r.run_id === bestW1Id;
+    const isSel = r.run_id === selId;
+    const rowCls = ['row-click', isBestW1 ? 'row-hl' : (isSel ? 'row-edge' : '')].filter(Boolean).join(' ');
+    const devCell = r.best_dev_word_ppl != null
+      ? `${Number(r.best_dev_word_ppl).toFixed(1)}<span class="muted" style="font-size:10px"> w</span>`
+      : (r.best_dev_ppl != null ? `${Number(r.best_dev_ppl).toFixed(2)}<span class="muted" style="font-size:10px"> t</span>` : '<span class="muted">—</span>');
+    const progCell = r.status === 'queued'
+      ? '<span class="muted">Queued</span>'
+      : `<span class="run-dot ${esc(r.status)}" style="display:inline-block;margin-right:5px;vertical-align:middle"></span>${Number(r.progress_pct || 0).toFixed(r.progress_pct >= 99.5 ? 0 : 1)}%`;
+    return `<tr class="${rowCls}" onclick="selectBabyLMRun('${esc(r.run_id)}')">
+      <td style="white-space:nowrap"><b>${esc(r.short_label || r.run_id)}</b>${isBestW1 ? ' <span class="pill pill-ok" style="padding:1px 6px;font-size:10px">BEST</span>' : (r.is_baseline ? ' <span class="pill pill-idle" style="padding:1px 6px;font-size:10px">BASE</span>' : '')}</td>
+      <td class="mono muted" style="font-size:11.5px;white-space:nowrap">${esc(r.host || '—')}</td>
+      <td class="num" style="white-space:nowrap">${progCell}</td>
+      <td class="num" title="${r.best_bpb != null ? 'BPB: ' + Number(r.best_bpb).toFixed(4) : ''}">${devCell}</td>
+      <td class="num">${f1(t.blimp)}</td>
+      <td class="num">${f1(t.blimp_supp)}</td>
+      <td class="num">${f1(t.ewok)}</td>
+      <td class="num">${f1(t.entity_tracking)}</td>
+      <td class="num">${f1(t.comps)}</td>
+      <td class="num">${f1(t.global_piqa)}</td>
+      <td class="num" style="color:var(--cyan);font-weight:600">${f2(r.zs_6task_avg)}</td>
+      <td class="num" title="${t.glue == null && r.live_glue_avg != null ? 'Live partial GLUE avg (completed + in-progress best_score)' : ''}">${t.glue != null ? f1(t.glue) : (r.live_glue_avg != null ? '<span style="color:var(--cyan)">~' + Number(r.live_glue_avg).toFixed(1) + '*</span>' : '<span class="muted">—</span>')}</td>
+      <td class="num" style="color:var(--emerald);font-weight:700" title="${r.nlp_average == null && r.live_nlp_average != null ? 'Live estimated NLP Avg (6-ZS + live partial GLUE)' : ''}">${r.nlp_average != null ? f2(r.nlp_average) : (r.live_nlp_average != null ? '<span style="color:var(--cyan);font-weight:600">~' + Number(r.live_nlp_average).toFixed(2) + '*</span>' : '<span class="muted">—</span>')}</td>
+      <td class="num" style="color:var(--violet)">${f2(r.reading)}</td>
+    </tr>`;
+  }).join('');
+
+  const refCompareRows = [r13, r3, r2, r1].filter(x => x && x.name).map(ref => `<tr class="row-ref">
+    <td style="white-space:nowrap">#${ref.rank} ${esc(ref.name)}</td>
+    <td class="mono" style="font-size:11px">Ref</td>
+    <td class="num">100%</td>
+    <td class="num">—</td>
+    <td class="num">${f1(ref.blimp)}</td>
+    <td class="num">${f1(ref.blimp_supp)}</td>
+    <td class="num">${f1(ref.ewok)}</td>
+    <td class="num">${f1(ref.entity_tracking)}</td>
+    <td class="num">${f1(ref.comps)}</td>
+    <td class="num">${f1(ref.global_piqa)}</td>
+    <td class="num">${f2(ref.zs_6task_avg)}</td>
+    <td class="num">${f1(ref.glue)}</td>
+    <td class="num"><b>${f2(ref.nlp_avg)}</b></td>
+    <td class="num">${f2(ref.reading)}</td>
+  </tr>`).join('');
+
+  const cmpEl = document.getElementById('blm-compare-tbl');
+  if (cmpEl) {
+    cmpEl.innerHTML = `<table>
+      <thead><tr>
+        <th>Run</th>
+        <th>Host</th>
+        <th class="num">Progress</th>
+        <th class="num" title="w = tokenizer-invariant Word PPL; t = Token PPL">Best Dev</th>
+        <th class="num">BLiMP</th>
+        <th class="num">Supp</th>
+        <th class="num">EWoK</th>
+        <th class="num">EntTrack</th>
+        <th class="num">COMPS</th>
+        <th class="num">G-PIQA</th>
+        <th class="num">6-ZS</th>
+        <th class="num">GLUE</th>
+        <th class="num">NLP Avg</th>
+        <th class="num">Reading</th>
+      </tr></thead>
+      <tbody>
+        ${cmpRowsHtml}
+        ${refCompareRows}
+      </tbody>
+    </table>`;
+  }
+
+  // --- Bottom Grid: Selected Run 7-Task Breakdown + Live (Super)GLUE Progress + Depth Lift ---
+  const tasksTitleEl = document.getElementById('blm-tasks-title');
+  if (tasksTitleEl) tasksTitleEl.textContent = `7-Task Breakdown — ${run.short_label || run.run_id || 'Selected Run'}`;
+  const tasks = ev.tasks || {};
+  const taskDefs = [
+    ['blimp', 'BLiMP', false],
+    ['blimp_supp', 'BLiMP-Supplement', false],
+    ['ewok', 'EWoK', false],
+    ['entity_tracking', 'Entity Tracking (Memory Edge)', true],
+    ['comps', 'COMPS', false],
+    ['global_piqa', 'GlobalPIQA', false],
+    ['glue', '(Super)GLUE Fine-Tune', false],
+  ];
+  const taskRowsHtml = taskDefs.map(([k, lbl, edge]) => {
+    const valCell = (k === 'glue' && tasks[k] == null && ev.live_glue_avg != null)
+      ? `<span style="color:var(--cyan)">~${Number(ev.live_glue_avg).toFixed(1)}* <span class="muted" style="font-size:10px">(live)</span></span>`
+      : f1(tasks[k]);
+    return `<tr class="${edge ? 'row-edge' : ''}">
+    <td>${esc(lbl)}</td>
+    <td class="num" style="color:var(--emerald);font-weight:700">${valCell}</td>
+    <td class="num">${f1(r63[k])}</td>
+    <td class="num">${f1(r13[k])}</td>
+    <td class="num">${f1(r3[k])}</td>
+    <td class="num">${f1(r2[k])}</td>
+    <td class="num">${f1(r1[k])}</td>
+  </tr>`;
+  }).join('');
+
+  document.getElementById('blm-tasks-tbl').innerHTML = `<table>
+    <thead><tr>
+      <th>Task</th>
+      <th class="num">${esc(run.short_label || 'Ours')}${ev.eval_T ? ' (T=' + ev.eval_T + ')' : ''}</th>
+      <th class="num">GPT-2 (#63)</th>
+      <th class="num">RecGPT (#13)</th>
+      <th class="num">#3 BabySteps</th>
+      <th class="num">#2 Pure</th>
+      <th class="num">#1 Overall</th>
+    </tr></thead>
+    <tbody>
+      ${taskRowsHtml}
+      <tr class="row-sep row-hl">
+        <td>NLP Average (7 Tasks)</td>
+        <td class="num">${ev.nlp_average != null ? Number(ev.nlp_average).toFixed(2) : (ev.live_nlp_average != null ? '<span style="color:var(--cyan)">~' + Number(ev.live_nlp_average).toFixed(2) + '* <span class="muted" style="font-size:10px">(live)</span></span>' : (ev.zs_6task_avg != null ? Number(ev.zs_6task_avg).toFixed(2) + ' <span class="muted">(6-ZS)</span>' : '<span class="muted">Pending</span>'))}</td>
+        <td class="num">${f2(r63.nlp_avg)}</td>
+        <td class="num">${f2(r13.nlp_avg)}</td>
+        <td class="num">${f2(r3.nlp_avg)}</td>
+        <td class="num">${f2(r2.nlp_avg)}</td>
+        <td class="num">${f2(r1.nlp_avg)}</td>
+      </tr>
+      <tr>
+        <td>Reading (Human-Like)</td>
+        <td class="num" style="color:var(--violet);font-weight:700">${ev.reading != null ? Number(ev.reading).toFixed(2) : '<span class="muted">Pending</span>'}</td>
+        <td class="num">${f2(r63.reading)}</td>
+        <td class="num">${f2(r13.reading)}</td>
+        <td class="num">${f2(r3.reading)}</td>
+        <td class="num">${f2(r2.reading)}</td>
+        <td class="num">${f2(r1.reading)}</td>
+      </tr>
+    </tbody>
+  </table>`;
+
+  // Live (Super)GLUE subtask progress: show for any actively evaluating Wave 1 run OR selected run if it has GLUE subtasks
+  const t2Glue = document.getElementById('blm-glue-subtasks');
+  if (t2Glue) {
+    const activeGlueRuns = runs.filter(r => {
+      const es = r.eval_subtasks || {};
+      return r.status === 'evaluating' || (es.active_tasks && es.active_tasks.length > 0);
+    });
+    const glueBlocks = [];
+    if (activeGlueRuns.length) {
+      activeGlueRuns.forEach(gr => {
+        glueBlocks.push(`<div class="glue-box" style="margin-bottom:10px">${buildGlueSubtasksHtml(gr.eval_subtasks, `Live (Super)GLUE Fine-Tuning — ${gr.short_label} (${gr.host})`)}</div>`);
+      });
+    } else if (Object.values(ev.glue_subtasks || {}).some(v => v != null)) {
+      glueBlocks.push(`<div class="glue-box" style="margin-bottom:0">${buildGlueSubtasksHtml(ev, `(Super)GLUE Subtask Breakdown — ${run.short_label || run.run_id}`)}</div>`);
+    }
+    if (glueBlocks.length) {
+      t2Glue.style.display = 'block';
+      t2Glue.innerHTML = glueBlocks.join('');
+    } else {
+      t2Glue.style.display = 'none';
+    }
+  }
+
+  // Silent Thinking Depth Lift Table (T = 1, 2, 3, 4, 6, 8, 10, 12, 16)
+  const depthSubEl = document.getElementById('blm-depth-sub');
+  if (depthSubEl) depthSubEl.textContent = `${run.short_label || 'Selected run'} · Test-time recurrence T = 1 → 16 (zero CoT)`;
+  const byT = ev.by_T || {};
+  const tKeys = ['1', '2', '3', '4', '6', '8', '10', '12', '16'];
+  const presentTs = tKeys.filter(k => byT[k] && (byT[k].dev_ppl != null || byT[k].dev_word_ppl != null || byT[k].dev_bpb != null || byT[k].nlp_average != null));
+  if (!presentTs.length) {
+    document.getElementById('blm-depth-tbl').innerHTML = `<div class="empty-state" style="padding:34px 10px">Waiting for BabyLM-dev multi-depth eval for ${esc(run.short_label || 'selected run')} (T = 1..16)...</div>`;
+  } else {
+    const hasWordCol = presentTs.some(k => byT[k].dev_word_ppl != null);
+    const hasBpbCol = presentTs.some(k => byT[k].dev_bpb != null);
+    document.getElementById('blm-depth-tbl').innerHTML = `<table>
+      <thead><tr>
+        <th>Depth</th>
+        ${hasWordCol ? '<th class="num">Word PPL (&darr;)</th>' : '<th class="num">Dev PPL (&darr;)</th>'}
+        ${hasBpbCol ? '<th class="num">BPB (&darr;)</th>' : ''}
+        <th class="num">NLP Avg (&uarr;)</th>
+      </tr></thead>
+      <tbody>${presentTs.map(k => {
+        const it = byT[k] || {};
+        const isBest = String(ev.eval_T || run.best_T || '') === k;
+        return `<tr class="${isBest ? 'row-hl' : ''}">
+          <td class="mono">T = ${k}${isBest ? ' *' : ''}</td>
+          ${hasWordCol
+            ? `<td class="num">${it.dev_word_ppl != null ? it.dev_word_ppl.toFixed(2) : (it.dev_ppl != null ? it.dev_ppl.toFixed(2) : '—')}</td>`
+            : `<td class="num">${it.dev_ppl != null ? it.dev_ppl.toFixed(2) : '—'}</td>`}
+          ${hasBpbCol ? `<td class="num">${it.dev_bpb != null ? it.dev_bpb.toFixed(3) : '—'}</td>` : ''}
+          <td class="num">${it.nlp_average != null ? it.nlp_average.toFixed(2) : '—'}</td>
+        </tr>`;
+      }).join('')}</tbody>
+    </table>`;
+  }
+}
+
+/* =================================================================== */
+/* TAB 1 BOTTOM: COMBINED MULTI-MODEL OVERLAY CHART (FIXED 100M X-AXIS)*/
+/* =================================================================== */
+function syncOverlayButtons() {
+  ['zoom', 'full'].forEach(k => {
+    const el = document.getElementById('ov-range-' + k);
+    if (el) el.classList.toggle('active', overlayRange === k);
+  });
+  ['word_ppl', 'tok_ppl', 'train_loss'].forEach(k => {
+    const el = document.getElementById('ov-metric-' + k);
+    if (el) el.classList.toggle('active', overlayMetric === k);
+  });
+  ['key', 'all'].forEach(k => {
+    const el = document.getElementById('ov-filter-' + k);
+    if (el) el.classList.toggle('active', overlayFilter === k);
+  });
+}
+
+function setOverlayRange(mode) {
+  overlayRange = (mode === 'full') ? 'full' : 'zoom';
+  lsSet('lrt_overlay_range', overlayRange);
+  syncOverlayButtons();
+  if (BABYLM_DATA) safeUpdateDom(() => renderOverlayChart(BABYLM_DATA));
+}
+
+function setOverlayMetric(metric) {
+  overlayMetric = (metric === 'tok_ppl' || metric === 'train_loss') ? metric : 'word_ppl';
+  lsSet('lrt_overlay_metric', overlayMetric);
+  syncOverlayButtons();
+  if (BABYLM_DATA) safeUpdateDom(() => renderOverlayChart(BABYLM_DATA));
+}
+
+function setOverlayFilter(filt) {
+  overlayFilter = (filt === 'all') ? 'all' : 'key';
+  lsSet('lrt_overlay_filter', overlayFilter);
+  syncOverlayButtons();
+  if (BABYLM_DATA) safeUpdateDom(() => renderOverlayChart(BABYLM_DATA));
+}
+
+function toggleOverlayRun(runId) {
+  if (!runId) return;
+  if (overlayHidden[runId]) {
+    delete overlayHidden[runId];
+  } else {
+    overlayHidden[runId] = true;
+  }
+  lsSet('lrt_overlay_hidden', JSON.stringify(Object.keys(overlayHidden)));
+  if (BABYLM_DATA) safeUpdateDom(() => renderOverlayChart(BABYLM_DATA));
+}
+
+function overlayRunStyle(cc) {
+  const id = String(cc.run_id || '');
+  const wNum = Number(cc.wave_num || 0);
+  if (id.startsWith('w5_A')) return { color: '#00ffaa', width: 3.8, dashed: false, dash: '', opacity: 1.0, bold: true, zOrder: 5, tag: 'w5_A' };
+  if (id.startsWith('w5_B')) return { color: '#ffe600', width: 3.8, dashed: false, dash: '', opacity: 1.0, bold: true, zOrder: 5, tag: 'w5_B' };
+  if (cc.is_wave5 || wNum >= 5) return { color: '#ff44dd', width: 3.6, dashed: false, dash: '', opacity: 1.0, bold: true, zOrder: 5, tag: cc.short_label || id };
+  if (id.startsWith('w4_A')) return { color: '#ff5c8a', width: 2.8, dashed: false, dash: '', opacity: 0.96, bold: true, zOrder: 4, tag: 'w4_A' };
+  if (id.startsWith('w4_B')) return { color: '#ff8c24', width: 2.8, dashed: false, dash: '', opacity: 0.96, bold: true, zOrder: 4, tag: 'w4_B' };
+  if (cc.is_wave4 || wNum === 4) return { color: '#f97316', width: 2.7, dashed: false, dash: '', opacity: 0.94, bold: true, zOrder: 4, tag: cc.short_label || id };
+  if (id.startsWith('w3_A')) return { color: '#38bdf8', width: 2.2, dashed: false, dash: '', opacity: 0.92, bold: true, zOrder: 3, tag: 'w3_A' };
+  if (id.startsWith('w3_B')) return { color: '#2dd4bf', width: 2.0, dashed: false, dash: '', opacity: 0.88, bold: false, zOrder: 3, tag: 'w3_B' };
+  if (cc.is_wave3 || wNum === 3) return { color: '#22d3ee', width: 2.1, dashed: false, dash: '', opacity: 0.88, bold: false, zOrder: 3, tag: cc.short_label || id };
+  if (id.startsWith('w2_A')) return { color: '#f472b6', width: 1.8, dashed: false, dash: '', opacity: 0.84, bold: false, zOrder: 2, tag: 'w2_A' };
+  if (id.startsWith('w2_B')) return { color: '#c084fc', width: 1.8, dashed: false, dash: '', opacity: 0.86, bold: false, zOrder: 2, tag: 'w2_B' };
+  if (id.startsWith('w2_C')) return { color: '#818cf8', width: 1.7, dashed: false, dash: '', opacity: 0.80, bold: false, zOrder: 2, tag: 'w2_C' };
+  if (cc.is_wave2 || wNum === 2) return { color: '#a78bfa', width: 1.7, dashed: false, dash: '', opacity: 0.82, bold: false, zOrder: 2, tag: cc.short_label || id };
+  if (id.startsWith('w1_D')) return { color: '#eab308', width: 1.5, dashed: true, dash: '6,4', opacity: 0.82, bold: false, zOrder: 1, tag: 'w1_D' };
+  if (id.startsWith('w1_C')) return { color: '#a3e635', width: 1.4, dashed: true, dash: '6,4', opacity: 0.72, bold: false, zOrder: 1, tag: 'w1_C' };
+  if (id.startsWith('w1_B')) return { color: '#2dd4bf', width: 1.4, dashed: true, dash: '6,4', opacity: 0.72, bold: false, zOrder: 1, tag: 'w1_B' };
+  if (id.startsWith('w1_A')) return { color: '#f59e0b', width: 1.4, dashed: true, dash: '6,4', opacity: 0.72, bold: false, zOrder: 1, tag: 'w1_A' };
+  if (id.startsWith('w1_F')) return { color: '#60a5fa', width: 1.4, dashed: true, dash: '6,4', opacity: 0.72, bold: false, zOrder: 1, tag: 'w1_F' };
+  if (id.startsWith('w1_E')) return { color: '#fb7185', width: 1.3, dashed: true, dash: '5,4', opacity: 0.66, bold: false, zOrder: 1, tag: 'w1_E' };
+  if (cc.is_baseline)        return { color: '#94a3b8', width: 1.5, dashed: true, dash: '3,3', opacity: 0.82, bold: false, zOrder: 0, tag: 'Run #1' };
+  return { color: '#cbd5e1', width: 1.5, dashed: true, dash: '5,4', opacity: 0.76, bold: false, zOrder: 1, tag: cc.short_label || id };
+}
+
+function renderOverlayChart(d) {
+  const host = document.getElementById('chart-babylm-overlay');
+  const tip = document.getElementById('tip-babylm-overlay');
+  const legEl = document.getElementById('overlay-legend');
+  const subEl = document.getElementById('overlay-sub');
+  const leadEl = document.getElementById('overlay-leader-pill');
+  if (!host) return;
+
+  const cmpMap = (d && d.comparison_curves) ? d.comparison_curves : {};
+  const runs = (d && d.runs) ? d.runs : [];
+  const bestV24Id = d ? (d.best_v24_run_id || 'w1_D_58m_dh128_k2') : 'w1_D_58m_dh128_k2';
+  const metricKey = overlayMetric === 'tok_ppl' ? 'dev_tok_ppl' : (overlayMetric === 'train_loss' ? 'train_loss' : 'dev_word_ppl');
+  const metricLabel = overlayMetric === 'tok_ppl' ? 'Dev Token PPL' : (overlayMetric === 'train_loss' ? 'Train Loss' : 'Dev Word PPL');
+  const fmtVal = v => overlayMetric === 'train_loss' ? v.toFixed(3) : (overlayMetric === 'tok_ppl' ? v.toFixed(2) : v.toFixed(1));
+  const isZoom = (overlayRange === 'zoom');
+
+  // Order runs consistently: w5_* -> w4_* -> w3_* -> w2_* -> best v2.4 -> other w1_* -> Run #1
+  const orderedIds = runs.map(r => r.run_id).filter(id => cmpMap[id]);
+  const hasWave5 = orderedIds.some(id => Number((cmpMap[id] || {}).wave_num || 0) >= 5);
+  const hasWave4 = orderedIds.some(id => Number((cmpMap[id] || {}).wave_num || 0) >= 4);
+  const topWaveZ = hasWave5 ? 5 : 4;
+  const keyBtn = document.getElementById('ov-filter-key');
+  if (keyBtn) keyBtn.textContent = hasWave5 ? 'Wave 5 + Key Baselines' : (hasWave4 ? 'Wave 4 + Key Baselines' : 'Wave 3 + 2 + Key Baselines');
+
+  if (subEl) {
+    const scopeTxt = overlayFilter === 'key'
+      ? (hasWave5
+          ? 'Wave 5 (v2.5.1 Clean) + Wave 4 (A/B) + Best w3 + Best w2 + Best w1 + Run #1'
+          : (hasWave4 ? 'Wave 4 (w4_A/B) + Best w3 + Top w2 (A/B) + Best w1 + Run #1' : 'v2.5 Wave 3 (RoPE) + Wave 2 + Best v2.4 + Run #1'))
+      : 'All Wave 5, Wave 4, Wave 3, Wave 2, Wave 1 & Run #1 models';
+    const rngTxt = isZoom ? 'Zoomed Ep 3–10 (28M–100M words, tight Y-zoom)' : 'Full Ep 1–10 (0M–100M words)';
+    const tokNote = overlayMetric === 'tok_ppl' ? ' · Note: Run #1 uses 16K BPE vs 32K Unigram' : '';
+    subEl.textContent = `${metricLabel} · ${scopeTxt} · ${rngTxt}${tokNote}`;
+  }
+
+  const defaultOverlaySet = (Array.isArray(d && d.default_overlay_ids) && d.default_overlay_ids.length)
+    ? new Set(d.default_overlay_ids)
+    : null;
+  const poolEntries = orderedIds
+    .map(id => cmpMap[id])
+    .filter(cc => {
+      if (overlayFilter === 'all') return true;
+      if (defaultOverlaySet) return defaultOverlaySet.has(cc.run_id);
+      return cc.is_wave5 || cc.is_wave4 || cc.is_wave3 || cc.is_wave2 || Number(cc.wave_num || 0) >= 2 || cc.is_baseline || cc.run_id === bestV24Id;
+    });
+
+  // Render clickable per-run legend pills
+  if (legEl) {
+    legEl.innerHTML = poolEntries.map(cc => {
+      const st = overlayRunStyle(cc);
+      const isOff = !!overlayHidden[cc.run_id];
+      const allMetricPts = (cc.points || []).filter(p => p[metricKey] != null);
+      const lastP = allMetricPts.length ? allMetricPts[allMetricPts.length - 1] : null;
+      const valTxt = lastP ? fmtVal(lastP[metricKey]) : (cc.status === 'training' ? 'live' : '—');
+      const xTxt = lastP
+        ? (lastP.words_m < 96 ? ` @${Math.round(lastP.words_m)}M` : '')
+        : (cc.status === 'training' && cc.words_m > 0 ? ` @${Number(cc.words_m).toFixed(1)}M` : '');
+      const swW = st.zOrder >= topWaveZ ? '3.6px' : (st.dashed ? '1.8px' : '2.4px');
+      return `<button class="overlay-leg-pill ${isOff ? 'off' : ''}" onclick="toggleOverlayRun('${esc(cc.run_id)}')" title="Click to toggle ${esc(cc.label)}">
+        <span class="overlay-swatch ${st.dashed ? 'dashed' : ''}" style="border-top-color:${st.color};border-top-width:${swW}"></span>
+        <span>${esc(cc.short_label || cc.run_id)}</span>
+        <span style="color:${st.color}">${esc(valTxt)}</span><span class="muted" style="font-size:10px">${esc(xTxt)}</span>
+      </button>`;
+    }).join('');
+  }
+
+  // Build visible series strictly on fixed words_m timeline (NEVER stretch partial runs!)
+  const xMin = isZoom ? 28 : 0;
+  const xMax = 100;
+  const xTicks = isZoom ? [30, 40, 50, 60, 70, 80, 90, 100] : [0, 20, 40, 60, 80, 100];
+
+  const visibleSeries = [];
+  poolEntries.forEach(cc => {
+    if (overlayHidden[cc.run_id]) return;
+    const st = overlayRunStyle(cc);
+    const rawPts = (cc.points || [])
+      .filter(p => p[metricKey] != null && p.words_m >= xMin && p.words_m <= 100.5)
+      .map(p => ({ x: Math.min(100, p.words_m), y: Number(p[metricKey]), epoch: p.epoch, raw: p }));
+    if (rawPts.length) {
+      visibleSeries.push({ cc, st, points: rawPts });
+    }
   });
 
-  renderInteractiveChart('chart-c125-ppl', 'tip-c125-ppl', {
-    xLabel: 'Tokens Seen (M) — Held-Out FineWeb-Edu Val Perplexity',
-    xFmt: v => `${v.toFixed(0)}M`,
-    xTipFmt,
-    extraTip,
-    valFmt: v => v.toFixed(2),
+  if (!visibleSeries.length) {
+    if (leadEl) { leadEl.textContent = 'No points in range'; leadEl.className = 'pill pill-idle'; }
+    host.innerHTML = `<div class="empty-state">${isZoom ? 'No visible runs have reached 28M words yet — switch to Full (Ep 1–10) or toggle a baseline run.' : 'Waiting for training/eval points...'}</div>`;
+    return;
+  }
+
+  // Compute leader badge (lowest latest value among visible runs)
+  const bestLatest = visibleSeries.reduce((best, s) => {
+    const lp = s.points[s.points.length - 1];
+    return (!best || lp.y < best.y) ? { tag: s.st.tag, y: lp.y, x: lp.x } : best;
+  }, null);
+  if (leadEl && bestLatest) {
+    leadEl.textContent = `LOWEST ${metricLabel.toUpperCase()}: ${bestLatest.tag} · ${fmtVal(bestLatest.y)}${bestLatest.x < 96 ? ' @' + Math.round(bestLatest.x) + 'M' : ''}`;
+    leadEl.className = 'pill pill-ok';
+  }
+
+  // Tight Y-axis auto-zoom across visible points (and visible best_ema_marker in word_ppl mode)
+  const allY = [];
+  visibleSeries.forEach(s => {
+    s.points.forEach(p => allY.push(p.y));
+    const mk = s.cc.best_ema_marker;
+    if (overlayMetric === 'word_ppl' && mk && mk.dev_word_ppl != null && mk.words_m >= xMin) {
+      allY.push(mk.dev_word_ppl);
+    }
+  });
+  const rawYMin = Math.min(...allY);
+  const rawYMax = Math.max(...allY);
+  let yMin, yMax;
+  if (isZoom) {
+    yMin = rawYMin * 0.98;
+    yMax = rawYMax * 1.03;
+  } else {
+    const span = Math.max(rawYMax - rawYMin, rawYMin * 0.05, 0.2);
+    yMin = Math.max(0, rawYMin - span * 0.06);
+    yMax = rawYMax + span * 0.08;
+  }
+  if (yMax <= yMin) { yMin = Math.max(0, rawYMin - 1); yMax = rawYMax + 1; }
+
+  const W = 1120, H = 400;
+  const pad = { l: 54, r: 152, t: 22, b: 40 };
+  const pw = W - pad.l - pad.r;
+  const ph = H - pad.t - pad.b;
+  const sx = x => pad.l + ((x - xMin) / (xMax - xMin)) * pw;
+  const sy = y => pad.t + ph - ((y - yMin) / (yMax - yMin)) * ph;
+
+  const svg = [];
+
+  // Subtle horizontal & vertical gridlines
+  for (let i = 0; i <= 5; i++) {
+    const val = yMin + (i / 5) * (yMax - yMin);
+    const yy = sy(val);
+    svg.push(`<line x1="${pad.l}" y1="${yy.toFixed(1)}" x2="${W - pad.r}" y2="${yy.toFixed(1)}" stroke="rgba(148,163,184,0.10)" stroke-width="1"/>`);
+    const yLbl = overlayMetric === 'train_loss' ? val.toFixed(2) : (val >= 100 ? val.toFixed(0) : val.toFixed(1));
+    svg.push(`<text x="${pad.l - 9}" y="${(yy + 3.5).toFixed(1)}" text-anchor="end" fill="#8b9bb4" font-size="11" font-family="ui-monospace,Consolas,monospace">${esc(yLbl)}</text>`);
+  }
+  xTicks.forEach(val => {
+    const xx = sx(val);
+    svg.push(`<line x1="${xx.toFixed(1)}" y1="${pad.t}" x2="${xx.toFixed(1)}" y2="${H - pad.b}" stroke="rgba(148,163,184,0.07)" stroke-width="1"/>`);
+    svg.push(`<text x="${xx.toFixed(1)}" y="${H - pad.b + 17}" text-anchor="middle" fill="#8b9bb4" font-size="11" font-family="ui-monospace,Consolas,monospace">${val}M</text>`);
+  });
+  svg.push(`<text x="${pad.l + pw / 2}" y="${H - 5}" text-anchor="middle" fill="#64748b" font-size="11" font-family="ui-monospace,Consolas,monospace">Words Exposed (Fixed ${xMin}M–100M Legal Cap Timeline — In-Progress Runs End at True Word Count)</text>`);
+
+  // Draw baseline/dashed curves first, then Wave 2 -> Wave 3 -> Wave 4 -> ultra-bold Wave 5 on top!
+  const drawOrder = visibleSeries.slice().sort((a, b) => (a.st.zOrder || 0) - (b.st.zOrder || 0));
+  drawOrder.forEach(s => {
+    const pts = s.points;
+    const isTopWave = (s.st.zOrder || 0) >= topWaveZ;
+    const dPath = pts.map((p, i) => `${i === 0 ? 'M' : 'L'}${sx(p.x).toFixed(1)},${sy(p.y).toFixed(1)}`).join(' ');
+    if (isTopWave) {
+      svg.push(`<path d="${dPath}" fill="none" stroke="#0b111e" stroke-width="${(s.st.width + 2.8).toFixed(1)}" opacity="0.78" stroke-linejoin="round" stroke-linecap="round"/>`);
+    }
+    svg.push(`<path d="${dPath}" fill="none" stroke="${s.st.color}" stroke-width="${s.st.width}" opacity="${s.st.opacity}" stroke-linejoin="round" stroke-linecap="round"${s.st.dashed ? ` stroke-dasharray="${s.st.dash}"` : ''}/>`);
+    if (overlayMetric !== 'train_loss' && pts.length <= 25) {
+      pts.forEach((p, pi) => {
+        const isLast = (pi === pts.length - 1);
+        const r = isLast ? (isTopWave ? 5.2 : (s.st.bold ? 4.3 : 3.3)) : (isTopWave ? 3.4 : (s.st.bold ? 2.7 : 2.1));
+        svg.push(`<circle cx="${sx(p.x).toFixed(1)}" cy="${sy(p.y).toFixed(1)}" r="${r}" fill="${s.st.color}" stroke="#0b111e" stroke-width="${isLast ? 1.5 : 1}"/>`);
+      });
+    } else if (pts.length) {
+      const lp = pts[pts.length - 1];
+      svg.push(`<circle cx="${sx(lp.x).toFixed(1)}" cy="${sy(lp.y).toFixed(1)}" r="${isTopWave ? 5.0 : (s.st.bold ? 4.1 : 3.2)}" fill="${s.st.color}" stroke="#0b111e" stroke-width="1.5"/>`);
+    }
+
+    // Optional Run #1 verified best EMA diamond marker (exact cross-tokenizer anchor at 75.4M)
+    const mk = s.cc.best_ema_marker;
+    if (overlayMetric === 'word_ppl' && mk && mk.dev_word_ppl != null && mk.words_m >= xMin) {
+      const mx = sx(mk.words_m), my = sy(mk.dev_word_ppl);
+      svg.push(`<polygon points="${mx.toFixed(1)},${(my - 5).toFixed(1)} ${(mx + 5).toFixed(1)},${my.toFixed(1)} ${mx.toFixed(1)},${(my + 5).toFixed(1)} ${(mx - 5).toFixed(1)},${my.toFixed(1)}" fill="#0b111e" stroke="${s.st.color}" stroke-width="1.8"/>`);
+      svg.push(`<text x="${(mx + 8).toFixed(1)}" y="${(my + 3.5).toFixed(1)}" fill="${s.st.color}" font-size="10" font-family="ui-monospace,Consolas,monospace" opacity="0.88">${esc(mk.label)}</text>`);
+    }
+  });
+
+  // De-collided direct end-of-line labels:
+  //   - Completed / near-100M runs (endX >= 92M): clean right-margin column with leader polyline
+  //   - In-progress partial runs (endX < 92M): crisp inline endpoint label at true x (NEVER implies 100M!)
+  const minGap = 16;
+  const yLo = pad.t + 10, yHi = H - pad.b - 6;
+
+  function decollideY(items, gap) {
+    items.sort((a, b) => a.targetY - b.targetY);
+    items.forEach(it => { it.labelY = Math.max(yLo, Math.min(yHi, it.targetY)); });
+    for (let pass = 0; pass < 6; pass++) {
+      for (let i = 1; i < items.length; i++) {
+        if (items[i].labelY - items[i - 1].labelY < gap) {
+          items[i].labelY = items[i - 1].labelY + gap;
+        }
+      }
+      if (items.length && items[items.length - 1].labelY > yHi) {
+        items[items.length - 1].labelY = yHi;
+        for (let i = items.length - 2; i >= 0; i--) {
+          if (items[i + 1].labelY - items[i].labelY < gap) {
+            items[i].labelY = items[i + 1].labelY - gap;
+          }
+        }
+      }
+    }
+    items.forEach(it => { it.labelY = Math.max(yLo, Math.min(yHi, it.labelY)); });
+  }
+
+  const rightLabels = [];
+  const partialLabels = [];
+  visibleSeries.forEach(s => {
+    const lp = s.points[s.points.length - 1];
+    const ex = sx(lp.x), ey = sy(lp.y);
+    const entry = {
+      s, lp, ex, ey, targetY: ey, labelY: ey,
+      text: lp.x >= 92
+        ? `${s.st.tag} ${fmtVal(lp.y)}`
+        : `${s.st.tag} ${fmtVal(lp.y)} @${Math.round(lp.x)}M`,
+    };
+    if (lp.x >= 92) {
+      rightLabels.push(entry);
+    } else {
+      entry.labelX = Math.min(W - pad.r - 4, ex + 10);
+      partialLabels.push(entry);
+    }
+  });
+
+  decollideY(rightLabels, minGap);
+  // 2D de-collision for partial inline labels (spread any pair overlapping in X)
+  partialLabels.sort((a, b) => a.targetY - b.targetY);
+  partialLabels.forEach(it => { it.labelY = Math.max(yLo, Math.min(yHi, it.targetY)); });
+  for (let pass = 0; pass < 6; pass++) {
+    for (let i = 1; i < partialLabels.length; i++) {
+      for (let j = 0; j < i; j++) {
+        if (Math.abs(partialLabels[i].labelX - partialLabels[j].labelX) < 138 &&
+            Math.abs(partialLabels[i].labelY - partialLabels[j].labelY) < 18) {
+          partialLabels[i].labelY = partialLabels[j].labelY + 18;
+        }
+      }
+    }
+  }
+  partialLabels.forEach(it => { it.labelY = Math.max(yLo, Math.min(yHi, it.labelY)); });
+
+  const rmX = W - pad.r + 16;
+  rightLabels.forEach(it => {
+    const elbowX = W - pad.r + 6;
+    svg.push(`<polyline points="${(it.ex + 4).toFixed(1)},${it.ey.toFixed(1)} ${elbowX.toFixed(1)},${it.ey.toFixed(1)} ${(rmX - 3).toFixed(1)},${it.labelY.toFixed(1)}" fill="none" stroke="${it.s.st.color}" stroke-width="1.1" opacity="0.6"/>`);
+    svg.push(`<text x="${rmX.toFixed(1)}" y="${(it.labelY + 3.5).toFixed(1)}" fill="${it.s.st.color}" font-size="${it.s.st.bold ? 11.5 : 10.5}" font-weight="${it.s.st.bold ? 700 : 600}" font-family="ui-monospace,Consolas,monospace">${esc(it.text)}</text>`);
+  });
+
+  partialLabels.forEach(it => {
+    const boxW = Math.max(88, it.text.length * 6.9 + 12);
+    const bx = Math.min(W - boxW - 4, it.labelX);
+    svg.push(`<line x1="${(it.ex + 4).toFixed(1)}" y1="${it.ey.toFixed(1)}" x2="${bx.toFixed(1)}" y2="${it.labelY.toFixed(1)}" stroke="${it.s.st.color}" stroke-width="1.15" opacity="0.7"/>`);
+    svg.push(`<rect x="${bx.toFixed(1)}" y="${(it.labelY - 10).toFixed(1)}" width="${boxW.toFixed(1)}" height="18" rx="5" fill="rgba(9,13,22,0.92)" stroke="${it.s.st.color}" stroke-opacity="0.55" stroke-width="1"/>`);
+    svg.push(`<text x="${(bx + 6).toFixed(1)}" y="${(it.labelY + 3).toFixed(1)}" fill="${it.s.st.color}" font-size="11" font-weight="${it.s.st.bold ? 700 : 600}" font-family="ui-monospace,Consolas,monospace">${esc(it.text)}</text>`);
+  });
+
+  // Hover crosshair + hit target
+  const chId = 'ov-ch', hiId = 'ov-hi';
+  svg.push(`<line id="${chId}" x1="0" y1="${pad.t}" x2="0" y2="${H - pad.b}" stroke="rgba(148,163,184,0.5)" stroke-width="1" stroke-dasharray="3,3" visibility="hidden"/>`);
+  svg.push(`<g id="${hiId}"></g>`);
+  svg.push(`<rect x="${pad.l}" y="${pad.t}" width="${pw}" height="${ph}" fill="transparent" style="cursor:crosshair" class="chart-hit"/>`);
+
+  host.innerHTML = `<svg class="chart-svg" viewBox="0 0 ${W} ${H}">${svg.join('')}</svg>`;
+
+  // Interactive hover with snap-to-eval + linear interpolation across visible runs (no extrapolation past partial runs!)
+  const allXs = [];
+  visibleSeries.forEach(s => s.points.forEach(p => allXs.push(p.x)));
+  const xSet = Array.from(new Set(allXs)).sort((a, b) => a - b);
+  const svgEl = host.querySelector('svg');
+  const hitEl = host.querySelector('.chart-hit');
+  const chEl = document.getElementById(chId);
+  const hiEl = document.getElementById(hiId);
+
+  function evalSeriesAt(pts, xTarget) {
+    if (!pts.length) return null;
+    // Direct snap if within 1.5M words of an actual point
+    let bestP = null, bestD = Infinity;
+    for (let i = 0; i < pts.length; i++) {
+      const dist = Math.abs(pts[i].x - xTarget);
+      if (dist < bestD) { bestD = dist; bestP = pts[i]; }
+    }
+    if (bestP && bestD <= 1.5) return { x: bestP.x, y: bestP.y, interp: false };
+    // Linear interpolation ONLY strictly inside [pts[0].x, pts[last].x] (NEVER extrapolate past partial run!)
+    if (xTarget < pts[0].x || xTarget > pts[pts.length - 1].x) return null;
+    for (let i = 1; i < pts.length; i++) {
+      if (pts[i - 1].x <= xTarget && xTarget <= pts[i].x) {
+        const span = pts[i].x - pts[i - 1].x;
+        const frac = span > 1e-6 ? (xTarget - pts[i - 1].x) / span : 0;
+        return { x: xTarget, y: pts[i - 1].y + frac * (pts[i].y - pts[i - 1].y), interp: true };
+      }
+    }
+    return null;
+  }
+
+  function showOverlayAt(clientX) {
+    const rect = svgEl.getBoundingClientRect();
+    const relX = ((clientX - rect.left) / rect.width) * W;
+    let xVal = Math.max(xMin, Math.min(xMax, xMin + ((relX - pad.l) / pw) * (xMax - xMin)));
+    // Snap cleanly when near an actual eval word count
+    let nearest = xVal, bestD = Infinity;
+    for (let i = 0; i < xSet.length; i++) {
+      const dist = Math.abs(xSet[i] - xVal);
+      if (dist < bestD) { bestD = dist; nearest = xSet[i]; }
+    }
+    if (bestD <= 1.8) xVal = nearest;
+
+    const nx = sx(xVal);
+    chEl.setAttribute('x1', nx.toFixed(1));
+    chEl.setAttribute('x2', nx.toFixed(1));
+    chEl.setAttribute('visibility', 'visible');
+
+    const matches = [];
+    visibleSeries.forEach(s => {
+      const evP = evalSeriesAt(s.points, xVal);
+      if (evP) matches.push({ s, ...evP });
+    });
+    matches.sort((a, b) => a.y - b.y);
+
+    let dots = '';
+    const minVal = matches.length ? matches[0].y : null;
+    const rows = matches.map((m, idx) => {
+      dots += `<circle cx="${sx(m.x).toFixed(1)}" cy="${sy(m.y).toFixed(1)}" r="4.6" fill="${m.s.st.color}" stroke="#ffffff" stroke-width="1.5"/>`;
+      const deltaStr = (idx > 0 && minVal != null) ? ` <span style="color:#94a3b8">(+${(m.y - minVal).toFixed(overlayMetric === 'train_loss' ? 3 : 1)})</span>` : '';
+      const prefix = m.interp ? '~' : '';
+      return `<div><span class="leg-dot" style="background:${m.s.st.color};margin-right:5px"></span><span style="color:#cbd5e1">${esc(m.s.cc.short_label || m.s.st.tag)}:</span> <b style="color:#fff">${prefix}${fmtVal(m.y)}</b>${deltaStr}</div>`;
+    });
+    hiEl.innerHTML = dots;
+    tip.innerHTML = `<div style="color:var(--cyan);font-weight:700;margin-bottom:4px;border-bottom:1px solid var(--border);padding-bottom:3px">${xVal.toFixed(1)}M Words (Ep ${(xVal / 10).toFixed(2)}) · ${esc(metricLabel)}</div>${rows.join('') || '<span class="muted">No run active at this word count</span>'}`;
+    tip.style.display = 'block';
+
+    const wrapRect = host.parentElement.getBoundingClientRect();
+    let leftPx = (clientX - wrapRect.left) + 16;
+    if (leftPx + 240 > wrapRect.width) leftPx = Math.max(8, (clientX - wrapRect.left) - 250);
+    tip.style.left = leftPx + 'px';
+    tip.style.top = '18px';
+  }
+  hitEl.addEventListener('mousemove', e => showOverlayAt(e.clientX));
+  hitEl.addEventListener('touchmove', e => { if (e.touches && e.touches[0]) showOverlayAt(e.touches[0].clientX); }, { passive: true });
+  hitEl.addEventListener('mouseleave', () => {
+    chEl.setAttribute('visibility', 'hidden');
+    hiEl.innerHTML = '';
+    tip.style.display = 'none';
+  });
+}
+
+async function pollBabyLM() {
+  try {
+    const url = selectedBabyLMRun
+      ? '/api/babylm?run=' + encodeURIComponent(selectedBabyLMRun)
+      : '/api/babylm';
+    const r = await fetch(url);
+    const d = await r.json();
+    BABYLM_DATA = d;
+    const sig = JSON.stringify([
+      d.selected_run_id, d.best_wave1_run_id, d.best_v24_run_id, d.default_overlay_ids, d.status, d.source, d.run,
+      (d.curves || []).length, d.eval, d.runs, d.comparison_curves, d.log_tail
+    ]);
+    if (sig !== lastBabyLMSig) {
+      lastBabyLMSig = sig;
+      safeUpdateDom(() => renderBabyLM(d));
+    }
+  } catch (e) {}
+}
+
+/* =================================================================== */
+/* TABS 3 & 4: SUDOKU RSI + COMPLETED 1.0B 125M CURVES                 */
+/* =================================================================== */
+function renderSudokuTab(rl) {
+  if (!rl) return;
+  const rpts = rl.round_points || [];
+  const f10 = rl.final_10k || {};
+  if (f10.em_pct != null) {
+    document.getElementById('sud-after-big').textContent = `${f10.em_pct.toFixed(2)}%`;
+    document.getElementById('sud-after-sub').textContent = `${Math.round(f10.em_pct * 100).toLocaleString()} / 10,000 · ${f10.avg_T || 68.4} avg loops · 508 GF`;
+  }
+
+  // Chart 1: Round 0 -> 6 Trajectory
+  const fastPts = rpts.filter(p => p.fast_em_pct != null).map(p => ({ x: p.round, y: p.fast_em_pct, meta: p }));
+  const deepPts = rpts.filter(p => p.deep_em_pct != null).map(p => ({ x: p.round, y: p.deep_em_pct, meta: p }));
+  const maxR = Math.max(6, ...rpts.map(p => p.round));
+  const xTicks = Array.from({ length: maxR + 1 }, (_, i) => i);
+  renderInteractiveChart('chart-rsi-traj', 'tip-rsi-traj', {
+    xLabel: 'Self-Play Round (0 Extra Human Answers)',
+    xMin: -0.15, xMax: maxR + 0.15, xTicks,
+    xFmt: v => RSI_ROUND_LABELS[Math.round(v)] || `R${Math.round(v)}`,
+    yMin: 35, yMax: 100, yFmt: v => `${Math.round(v)}%`,
+    hLines: [
+      { label: 'HRM 27M (55.0%)', y: 55.0, color: '#fbbf24' },
+      { label: 'TRM 7M #1 (87.4%)', y: 87.4, color: '#94a3b8' },
+    ],
+    xTipFmt: (x, m) => `${RSI_ROUND_LABELS[Math.round(x)] || 'R' + Math.round(x)}${m && m.verified_pool ? ' · Pool: ' + m.verified_pool.toLocaleString() : ''}`,
+    valFmt: v => `${v.toFixed(2)}%`,
+    series: [
+      { name: 'OURS Deep (256 loops)', color: '#34d399', width: 2.9, points: deepPts },
+      { name: 'OURS Fast (32 loops)', color: '#38bdf8', width: 2.4, points: fastPts },
+    ],
+  });
+
+  // Chart 2: Before vs After by Thinking Budget
+  const bLad = rl.before_ladder || [];
+  const aLad = rl.after_ladder || [];
+  const aRd = rl.after_round || 6;
+  document.getElementById('rsi-cmp-leg').innerHTML =
+    `<span class="leg-item"><span class="leg-dot" style="background:#34d399"></span>After RSI (Round ${aRd})</span>` +
+    `<span class="leg-item"><span class="leg-dot" style="background:#94a3b8"></span>Before RSI (Round 0)</span>`;
+  const bMap = {}, aMap = {};
+  bLad.forEach(p => { bMap[p.x] = p; });
+  aLad.forEach(p => { aMap[p.x] = p; });
+  renderInteractiveChart('chart-rsi-cmp', 'tip-rsi-cmp', {
+    xLabel: 'Test-Time Thinking Budget (Zero CoT)',
+    xMin: -0.2, xMax: 4.2, xTicks: [0, 1, 2, 3, 4],
+    xFmt: v => RSI_THINK_LABELS[Math.round(v)] || '',
+    yMin: 35, yMax: 100, yFmt: v => `${Math.round(v)}%`,
     fillFirst: true,
+    xTipFmt: x => RSI_THINK_LABELS[Math.round(x)] || '',
+    extraTip: m => {
+      if (!m || !bMap[m.x] || !aMap[m.x]) return '';
+      const df = aMap[m.x].em_pct - bMap[m.x].em_pct;
+      return `<div style="margin-top:3px;color:var(--emerald);font-weight:700">Gain: ${df >= 0 ? '+' : ''}${df.toFixed(2)} pp</div>`;
+    },
+    valFmt: v => `${v.toFixed(2)}%`,
+    series: [
+      { name: `After RSI (R${aRd})`, color: '#34d399', width: 2.9, points: aLad.map(p => ({ x: p.x, y: p.em_pct, meta: p })) },
+      { name: 'Before RSI (R0)', color: '#94a3b8', width: 2.2, dashed: true, points: bLad.map(p => ({ x: p.x, y: p.em_pct, meta: p })) },
+    ],
+  });
+
+  // Official N=10,000 Strata & Budget Table
+  const ladder = (f10.ladder && f10.ladder.length) ? f10.ladder : [
+    { label: 'Fast (K=2, T=32)', em_pct: 70.02, avg_T: 32.0, flops_gf: 29.9, ms: 2.22 },
+    { label: 'Adaptive K=2 (T≤256)', em_pct: 86.91, avg_T: 77.7, flops_gf: 73.5, ms: 6.13 },
+    { label: 'Adaptive K=4 (T≤256)', em_pct: 88.58, avg_T: 74.2, flops_gf: 138.9, ms: 10.64 },
+    { label: 'Adaptive K=8 (T≤256)', em_pct: 90.12, avg_T: 71.0, flops_gf: 264.2, ms: 19.17 },
+    { label: 'Adaptive K=16 (T≤256)', em_pct: 91.50, avg_T: 68.4, flops_gf: 507.7, ms: 35.67 },
+  ];
+  const strata = (f10.strata && f10.strata.length) ? f10.strata : [
+    { label: 'Easy (r0)', n: 1411, em_pct: 100.0, avg_T: 33.4 },
+    { label: 'Medium (r1–19)', n: 4097, em_pct: 90.58, avg_T: 72.4 },
+    { label: 'Extreme (r20+)', n: 4492, em_pct: 89.67, avg_T: 75.8 },
+  ];
+  document.getElementById('sud-strata-tbl').innerHTML = `
+    <div class="section-lbl">By Thinking Budget (Official N = 10,000)</div>
+    <table style="margin-bottom:18px">
+      <thead><tr><th>Mode</th><th class="num">Exact Match</th><th class="num">Avg Loops</th><th class="num">FLOPs</th><th class="num">Latency</th></tr></thead>
+      <tbody>${ladder.map(row => `<tr class="${row.em_pct >= 91 ? 'row-hl' : ''}">
+        <td>${esc(row.label)}</td>
+        <td class="num"><b>${row.em_pct != null ? row.em_pct.toFixed(2) + '%' : '—'}</b></td>
+        <td class="num">${row.avg_T != null ? row.avg_T.toFixed(1) : '—'}</td>
+        <td class="num">${row.flops_gf != null ? row.flops_gf.toFixed(0) + ' GF' : '—'}</td>
+        <td class="num">${row.ms != null ? row.ms.toFixed(1) + ' ms' : '—'}</td>
+      </tr>`).join('')}</tbody>
+    </table>
+    <div class="section-lbl">By Puzzle Difficulty Strata (K=16, N = 10,000)</div>
+    <table>
+      <thead><tr><th>Difficulty Stratum</th><th class="num">Puzzles</th><th class="num">Exact Match</th><th class="num">Avg Loops</th></tr></thead>
+      <tbody>${strata.map(s => `<tr class="${s.key === 'r20p' ? 'row-hl' : ''}">
+        <td>${esc(s.label)}</td>
+        <td class="num">${s.n.toLocaleString()}</td>
+        <td class="num"><b>${s.em_pct != null ? s.em_pct.toFixed(2) + '%' : '—'}</b></td>
+        <td class="num">${s.avg_T != null ? s.avg_T.toFixed(1) : '—'}</td>
+      </tr>`).join('')}</tbody>
+    </table>`;
+}
+
+function render125mCurves(ch) {
+  if (!ch || !ch.models) return;
+  const hd = ch.models.hyper_delta_v23;
+  const gp = ch.models.gpt2_125m;
+  const lossSeries = [], pplSeries = [];
+  if (hd && hd.points) {
+    lossSeries.push({ name: 'HyperDelta-125M', color: '#34d399', width: 2.6, points: hd.points.filter(p => p.val_loss != null).map(p => ({ x: p.tokens_m, y: p.val_loss })) });
+    pplSeries.push({ name: 'HyperDelta-125M', color: '#34d399', width: 2.6, points: hd.points.filter(p => p.val_ppl != null).map(p => ({ x: p.tokens_m, y: p.val_ppl })) });
+  }
+  if (gp && gp.points) {
+    lossSeries.push({ name: 'GPT-2-125M', color: '#fbbf24', width: 2.2, dashed: true, points: gp.points.filter(p => p.val_loss != null).map(p => ({ x: p.tokens_m, y: p.val_loss })) });
+    pplSeries.push({ name: 'GPT-2-125M', color: '#fbbf24', width: 2.2, dashed: true, points: gp.points.filter(p => p.val_ppl != null).map(p => ({ x: p.tokens_m, y: p.val_ppl })) });
+  }
+  renderInteractiveChart('chart-c125-loss', 'tip-c125-loss', {
+    xLabel: 'Tokens Seen (Millions, 1.0B Iso-Token)',
+    xFmt: v => `${Math.round(v)}M`,
+    xTipFmt: x => `${x.toFixed(0)}M Tokens`,
+    valFmt: v => v.toFixed(4),
+    series: lossSeries,
+  });
+  renderInteractiveChart('chart-c125-ppl', 'tip-c125-ppl', {
+    xLabel: 'Tokens Seen (Millions, 1.0B Iso-Token)',
+    xFmt: v => `${Math.round(v)}M`,
+    xTipFmt: x => `${x.toFixed(0)}M Tokens`,
+    valFmt: v => `${v.toFixed(2)} PPL`,
     series: pplSeries,
   });
 }
@@ -5498,1156 +8777,114 @@ async function pollCurves() {
     const r = await fetch('/api/curves');
     const d = await r.json();
     CURVES_DATA = d;
-    document.getElementById('curves-ts').textContent = 'Updated: ' + (d.updated_utc || '');
-    const c125Ts = document.getElementById('c125-ts');
-    if (c125Ts) c125Ts.textContent = 'Updated: ' + (d.updated_utc || '');
-    const rsiTs = document.getElementById('rsi-curves-ts');
-    if (rsiTs) rsiTs.textContent = 'Updated: ' + (d.updated_utc || '');
-
-    const sel = document.getElementById('curve-exp-sel');
-    const groups = d.explorer_groups || [];
-    const savedExp = lsGet('lrt_curve_exp', '');
-    const prevVal = sel.value || savedExp;
-    const prevOpts = Array.from(sel.options).map(o => o.value).join('|');
-    const newOpts = groups.map(g => g.id).join('|');
-    if (prevOpts !== newOpts) {
-      safeUpdateDom(() => {
-        sel.innerHTML = groups.map(g => `<option value="${esc(g.id)}">${esc(g.label)}</option>`).join('');
-        if (prevVal && groups.some(g => g.id === prevVal)) sel.value = prevVal;
-        renderExplorerCurve();
-      });
-    } else if (prevVal && (prevVal.startsWith('chinchilla_125m_live') || prevVal.startsWith('rsi_distill'))) {
-      const expSig = JSON.stringify((groups.find(g => g.id === prevVal) || {}).series || []);
-      if (expSig !== sel.dataset.lastSig) {
-        sel.dataset.lastSig = expSig;
-        safeUpdateDom(() => renderExplorerCurve());
-      }
-    }
-
     const rl = d.rsi_live || {};
-    const rlSig = JSON.stringify(rl);
-    if (rlSig !== lastRsiCurveSig) {
-      lastRsiCurveSig = rlSig;
-      safeUpdateDom(() => renderRsiLivePanel(rl));
+    const sSig = JSON.stringify([rl.round_points, rl.final_10k, rl.after_round]);
+    if (sSig !== lastSudokuSig) {
+      lastSudokuSig = sSig;
+      safeUpdateDom(() => renderSudokuTab(rl));
     }
-
-    const sl = d.sudoku_live || {};
-    const slSig = JSON.stringify([sl.phase1_count, sl.phase2_count, sl.latest]);
-    if (slSig !== lastSudCurveSig) {
-      lastSudCurveSig = slSig;
-      safeUpdateDom(() => renderSudokuLiveCharts(sl));
-    }
-
     const ch = d.chinchilla_125m_live || {};
-    const chSig = JSON.stringify([ch.active, ch.latest, Object.keys(ch.models || {}).length]);
-    if (chSig !== lastC125CurveSig) {
-      lastC125CurveSig = chSig;
-      safeUpdateDom(() => renderChinchilla125mCharts(ch));
+    const cSig = JSON.stringify([ch.active, Object.keys(ch.models || {}).length, ch.latest]);
+    if (cSig !== last125mCurveSig) {
+      last125mCurveSig = cSig;
+      safeUpdateDom(() => render125mCurves(ch));
     }
   } catch (e) {}
 }
 
-function showTab(name, btn) {
-  document.querySelectorAll('.panel').forEach(p => p.classList.remove('active'));
-  document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
-  const panel = document.getElementById('tab-' + name);
-  if (panel) panel.classList.add('active');
-  const targetBtn = btn || document.getElementById('btn-tab-' + name);
-  if (targetBtn) targetBtn.classList.add('active');
-  lsSet('lrt_active_tab', name);
-}
-
-function esc(s) {
-  return String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
-}
-
-function fmtMetric(mean, std, isLm) {
-  if (mean === null || mean === undefined) return '<span class="sub">—</span>';
-  if (isLm) {
-    return std && std > 0 ? `${mean.toFixed(2)} &plusmn; ${std.toFixed(2)}` : mean.toFixed(2);
-  }
-  const pm = mean * 100, ps = (std || 0) * 100;
-  return ps > 0 ? `${pm.toFixed(2)} &plusmn; ${ps.toFixed(2)}%` : `${pm.toFixed(2)}%`;
-}
-
-let lastFleetRemoteSig = '';
-let lastFleetLocalSig = '';
-let lastFleetColabSig = '';
-
-function renderTelemetrySparkline(el, series, titleLeft) {
-  if (!el) return;
-  const valid = (series || []).filter(s => s.vals && s.vals.length >= 2);
-  if (!valid.length) {
-    el.style.display = 'none';
-    return;
-  }
-  el.style.display = 'block';
-  const W = 340, H = 56, pad = { l: 4, r: 4, t: 5, b: 5 };
-  const pw = W - pad.l - pad.r, ph = H - pad.t - pad.b;
-  const maxN = Math.max(...valid.map(s => s.vals.length));
-  const sx = i => pad.l + (maxN > 1 ? (i / (maxN - 1)) * pw : pw);
-  const sy = v => pad.t + ph - (Math.max(0, Math.min(100, v || 0)) / 100.0) * ph;
-  const grid = [0, 50, 100].map(v => {
-    const yy = sy(v).toFixed(1);
-    return `<line x1="${pad.l}" y1="${yy}" x2="${W - pad.r}" y2="${yy}" stroke="#16243d" stroke-width="1"/>`;
-  }).join('');
-  const paths = valid.map(s => {
-    const d = s.vals.map((v, i) => `${i === 0 ? 'M' : 'L'}${sx(i).toFixed(1)},${sy(v).toFixed(1)}`).join(' ');
-    const dash = s.dashed ? ' stroke-dasharray="3,2"' : '';
-    return `<path d="${d}" fill="none" stroke="${s.color}" stroke-width="${s.width || 1.9}" stroke-linejoin="round" stroke-linecap="round"${dash}/>`;
-  }).join('');
-  const leg = valid.map(s => `<span style="display:inline-flex;align-items:center;gap:4px"><span class="leg-dot" style="width:7px;height:7px;background:${s.color}"></span>${esc(s.label)}</span>`).join(' ');
-  el.innerHTML = `<div class="spark-head"><span>${esc(titleLeft)}</span><span style="display:flex;gap:8px;flex-wrap:wrap">${leg}</span></div>` +
-    `<svg viewBox="0 0 ${W} ${H}" style="width:100%;height:52px;display:block">${grid}${paths}</svg>`;
-}
-
-function renderGpuUnitBox(g, accentColor) {
-  const uP = Math.max(0, Math.min(100, g.util_pct || 0));
-  const mP = Math.max(0, Math.min(100, g.mem_pct || 0));
-  const mCol = mP > 85 ? 'var(--rose)' : (mP > 60 ? 'var(--amber)' : 'var(--violet)');
-  const usedMiB = g.mem_used_mib != null ? Math.round(g.mem_used_mib).toLocaleString() : '—';
-  const totMiB = g.mem_total_mib != null ? Math.round(g.mem_total_mib).toLocaleString() : '—';
-  const usedGb = g.mem_used_mib != null ? (g.mem_used_mib / 1024).toFixed(1) : '—';
-  const totGb = g.mem_total_mib != null ? (g.mem_total_mib / 1024).toFixed(0) : '—';
-  const shortNm = g.short_name || (g.gpu_name || 'GPU').replace(/^NVIDIA\s+(GeForce\s+)?/i, '');
-  const uBadgeCls = uP >= 70 ? 'b-pass' : (uP >= 25 ? 'b-info' : 'b-vio');
-  return `<div class="gpu-unit">
-    <div class="gpu-unit-head">
-      <span>GPU ${g.index} &middot; <span style="color:var(--cyan)">${esc(shortNm)}</span></span>
-      <span class="badge ${uBadgeCls}">${esc(g.util_str || Math.round(uP) + '%')}</span>
-    </div>
-    <div class="hw-row">
-      <span style="color:var(--muted);min-width:34px">Util</span>
-      <div class="hw-bar-lg"><span style="width:${uP}%;background:${accentColor}"></span></div>
-      <b style="min-width:36px;text-align:right">${Math.round(uP)}%</b>
-    </div>
-    <div class="hw-row">
-      <span style="color:var(--muted);min-width:34px">VRAM</span>
-      <div class="hw-bar-lg"><span style="width:${mP}%;background:${mCol}"></span></div>
-      <b style="min-width:36px;text-align:right">${mP.toFixed(0)}%</b>
-    </div>
-    <div style="display:flex;flex-wrap:wrap;justify-content:space-between;gap:4px;font-size:11px;color:var(--muted);font-family:ui-monospace,Consolas,monospace;margin-top:4px">
-      <span><b>${usedGb}/${totGb} GB</b> (${usedMiB}/${totMiB} MiB)</span>
-      <span>${g.temp_c != null ? Math.round(g.temp_c) + '°C' : '—'}${g.power_w != null ? ' · ' + Math.round(g.power_w) + 'W' : ''}</span>
-    </div>
-  </div>`;
-}
-
-async function pollFleet() {
-  try {
-    const r = await fetch('/api/status');
-    const d = await r.json();
-    const f = d.fleet || {};
-    const lg = d.local_gpu || {};
-    const rg = d.remote_gpu || {};
-    const pg = d.playground || {};
-    const sessions = f.sessions || [];
-    const primarySess = sessions.length ? sessions[0] : null;
-    const rGpus = rg.gpus || [];
-    const rAgg = rg.aggregate || {};
-    const rLabel = rg.label || (rGpus.length ? `${rGpus.length}× ${rGpus[0].short_name || 'GPU'}` : 'Remote Multi-GPU');
-    const lShort = (lg.gpu_name || 'Local GPU').replace(/^NVIDIA\s+(GeForce\s+)?/i, '');
-
-    // Header live telemetry pills (Remote Multi-GPU + Local Workstation GPU + Colab)
-    const hdrRem = document.getElementById('hdr-remote-pill');
-    if (hdrRem) {
-      if (rg.available && rGpus.length) {
-        const gTxt = rGpus.map(g => `G${g.index} ${g.util_str} (${(g.mem_used_mib / 1024).toFixed(1)}/${(g.mem_total_mib / 1024).toFixed(0)}GB, ${Math.round(g.temp_c || 0)}°C${g.power_w != null ? ', ' + Math.round(g.power_w) + 'W' : ''})`).join(' · ');
-        const maxU = Math.max(...rGpus.map(g => g.util_pct || 0));
-        hdrRem.textContent = `${rLabel}: ${gTxt}`;
-        hdrRem.className = 'badge ' + (maxU >= 30 ? 'b-pass' : 'b-vio');
-      } else if (rg.enabled === false) {
-        hdrRem.textContent = `Remote Multi-GPU: not configured`;
-        hdrRem.className = 'badge b-info';
-      } else {
-        hdrRem.textContent = `${rLabel}: ${rg.error || 'polling...'}`;
-        hdrRem.className = 'badge b-warn';
-      }
-    }
-
-    const hdrGpu = document.getElementById('hdr-gpu-pill');
-    if (lg.available) {
-      const memGbU = (lg.mem_used_mib / 1024).toFixed(1);
-      const memGbT = (lg.mem_total_mib / 1024).toFixed(1);
-      const lockTxt = lg.lock_holder ? ` · Lock: ${lg.lock_holder.owner}` : '';
-      hdrGpu.textContent = `Local ${lShort}: ${lg.util_str} | ${memGbU}/${memGbT} GB | ${Math.round(lg.temp_c)}°C${lockTxt}`;
-      hdrGpu.className = 'badge ' + ((lg.util_pct || 0) >= 50 ? 'b-pass' : 'b-info');
-    } else {
-      hdrGpu.textContent = `Local GPU: ${lg.error || 'polling...'}`;
-      hdrGpu.className = 'badge b-warn';
-    }
-
-    const hdrColab = document.getElementById('hdr-colab-pill');
-    const nAct = f.active_assignments ?? sessions.length;
-    if (primarySess) {
-      const g = primarySess.gpu_telemetry || {};
-      const lt = primarySess.live_train || {};
-      const shortName = (g.gpu_name || '').includes('Blackwell') ? 'Blackwell 96GB' : (g.gpu_name || primarySess.hardware);
-      const vramGb = (g.mem_used_mib != null && g.mem_total_mib != null)
-        ? `${(g.mem_used_mib / 1024).toFixed(1)}/${(g.mem_total_mib / 1024).toFixed(1)} GB`
-        : (g.mem_used ? `${g.mem_used}/${g.mem_total}` : 'connecting...');
-      const spTxt = lt.tok_per_sec
-        ? ` | ${(lt.tok_per_sec / 1000).toFixed(1)}k tok/s`
-        : (lt.steps_per_sec ? ` | ${lt.steps_per_sec} st/s` : '');
-      const tokTxt = lt.tokens_m != null ? ` | ${lt.tokens_m.toFixed(1)}M tok` : '';
-      const etaTxt = lt.eta_min != null ? ` | ETA ${fmtEta(lt.eta_min)}` : '';
-      const tempTxt = g.temp_c != null ? ` | ${Math.round(g.temp_c)}°C` : '';
-      hdrColab.textContent = `Colab ${shortName} [${primarySess.name}]: ${g.util || 'live'} | ${vramGb}${tempTxt}${tokTxt}${spTxt}${etaTxt}`;
-      hdrColab.className = 'badge b-pass';
-    } else if (nAct > 0) {
-      hdrColab.textContent = `Colab GPU: ${nAct} active (${f.usage_rate_hr != null ? f.usage_rate_hr.toFixed(1) + ' CU/hr' : 'live'})`;
-      hdrColab.className = 'badge b-warn';
-    } else {
-      hdrColab.textContent = `Colab: Completed & Stopped (0 CU/hr${f.balance_units != null ? ' · ' + f.balance_units.toFixed(1) + ' CU left' : ''})`;
-      hdrColab.className = 'badge b-pass';
-    }
-
-    // KPI #1: Remote Multi-GPU Server
-    const kRemLbl = document.getElementById('kpi-remote-lbl');
-    const kRem = document.getElementById('kpi-remote-gpu');
-    const kRemSub = document.getElementById('kpi-remote-sub');
-    if (kRemLbl) kRemLbl.textContent = `${rLabel} ($0/hr)`;
-    if (kRem && kRemSub) {
-      if (rg.available && rGpus.length) {
-        const totUsedGb = (rAgg.total_mem_used_mib || rGpus.reduce((s, g) => s + (g.mem_used_mib || 0), 0)) / 1024;
-        const totCapGb = (rAgg.total_mem_total_mib || rGpus.reduce((s, g) => s + (g.mem_total_mib || 0), 0)) / 1024;
-        const maxU = rAgg.max_util_pct ?? Math.max(...rGpus.map(g => g.util_pct || 0));
-        kRem.textContent = rGpus.map(g => `G${g.index}:${g.util_str}`).join(' · ') + ` · ${totUsedGb.toFixed(1)}/${totCapGb.toFixed(0)}GB`;
-        kRem.style.color = maxU >= 30 ? 'var(--emerald)' : 'var(--violet)';
-        const pwrTxt = rAgg.total_power_w != null ? `Total ${Math.round(rAgg.total_power_w)}W` : '';
-        const tmpTxt = rAgg.max_temp_c != null ? `Peak ${Math.round(rAgg.max_temp_c)}°C` : '';
-        kRemSub.textContent = [pwrTxt, tmpTxt, ...rGpus.map(g => `G${g.index} ${(g.mem_used_mib/1024).toFixed(1)}GB ${Math.round(g.temp_c||0)}°C`)].filter(Boolean).join(' · ');
-      } else if (rg.enabled === false) {
-        kRem.textContent = 'Not Configured';
-        kRem.style.color = 'var(--muted)';
-        kRemSub.textContent = 'Set LRT_REMOTE_SSH_HOST to enable';
-      } else {
-        kRem.textContent = 'Offline / Polling';
-        kRem.style.color = 'var(--amber)';
-        kRemSub.textContent = rg.error || 'SSH polling...';
-      }
-    }
-
-    // PROMINENT UNIFIED 3-MACHINE FLEET CARD #1: Remote Multi-GPU Server (Full GPU 0 + GPU 1 Parity!)
-    const remSig = JSON.stringify([rg.enabled, rg.available, rLabel, rGpus, rAgg, rg.latest_step_line, rg.error, (rg.history || []).length]);
-    if (remSig !== lastFleetRemoteSig) {
-      lastFleetRemoteSig = remSig;
-      safeUpdateDom(() => {
-        const fTitle = document.getElementById('fleet-remote-title');
-        const fBadge = document.getElementById('fleet-remote-badge');
-        const fAgg = document.getElementById('fleet-remote-agg');
-        const fGpus = document.getElementById('fleet-remote-gpus');
-        const fSpark = document.getElementById('fleet-remote-spark');
-        const fJob = document.getElementById('fleet-remote-job');
-        const fCard = document.getElementById('fleet-remote-card');
-        if (fTitle) fTitle.textContent = `⚡ ${rLabel}`;
-        if (rg.available && rGpus.length) {
-          const maxU = rAgg.max_util_pct ?? Math.max(...rGpus.map(g => g.util_pct || 0));
-          const totUsedGb = (rAgg.total_mem_used_mib || 0) / 1024;
-          const totCapGb = (rAgg.total_mem_total_mib || 0) / 1024;
-          if (fCard) fCard.style.borderColor = maxU >= 30 ? 'rgba(52,211,153,.68)' : 'rgba(167,139,250,.55)';
-          if (fBadge) {
-            fBadge.textContent = maxU >= 30 ? `TRAINING LIVE · ${rGpus.length}× GPU` : `READY · SSH LIVE`;
-            fBadge.className = 'badge ' + (maxU >= 30 ? 'b-pass' : 'b-info');
-          }
-          if (fAgg) {
-            fAgg.innerHTML = `
-              <span class="badge b-pass">Avg Util: ${(rAgg.avg_util_pct ?? 0).toFixed(0)}%</span>
-              <span class="badge b-vio">VRAM: ${totUsedGb.toFixed(1)} / ${totCapGb.toFixed(0)} GB (${(rAgg.total_mem_pct ?? 0).toFixed(1)}%)</span>
-              ${rAgg.total_power_w != null ? `<span class="badge b-warn">Total: ${Math.round(rAgg.total_power_w)} W</span>` : ''}
-              ${rAgg.max_temp_c != null ? `<span class="badge b-info">Peak: ${Math.round(rAgg.max_temp_c)}°C</span>` : ''}`;
-          }
-          if (fGpus) {
-            fGpus.innerHTML = rGpus.map((g, idx) => renderGpuUnitBox(g, idx === 0 ? 'var(--emerald)' : 'var(--cyan)')).join('');
-          }
-          const hist = rg.history || [];
-          const sparkSeries = rGpus.map((g, idx) => ({
-            label: `G${g.index} Util`,
-            color: idx === 0 ? '#34d399' : '#38bdf8',
-            width: 2.0,
-            vals: hist.map(h => (h.gpus_util && h.gpus_util[idx] != null) ? h.gpus_util[idx] : 0),
-          }));
-          sparkSeries.push({
-            label: 'Total VRAM%',
-            color: '#a78bfa',
-            width: 1.6,
-            dashed: true,
-            vals: hist.map(h => h.mem_pct || 0),
-          });
-          renderTelemetrySparkline(fSpark, sparkSeries, `Live Telemetry (${hist.length * 5}s window)`);
-          if (fJob) {
-            fJob.innerHTML = rg.latest_step_line
-              ? `<span class="badge b-pass" style="white-space:normal;line-height:1.4">Active: ${esc(rg.latest_step_line)}</span>`
-              : `<span class="sub">SSH 5s read-only telemetry active (expand Raw Logs below for full stream)</span>`;
-          }
-        } else {
-          if (fBadge) {
-            fBadge.textContent = rg.enabled === false ? 'OPTIONAL · UNSET' : 'CONNECTING...';
-            fBadge.className = 'badge ' + (rg.enabled === false ? 'b-info' : 'b-warn');
-          }
-          if (fAgg) fAgg.innerHTML = '';
-          if (fGpus) fGpus.innerHTML = `<div class="sub" style="padding:10px 0">${esc(rg.error || 'Polling remote SSH multi-GPU node...')}</div>`;
-          if (fSpark) fSpark.style.display = 'none';
-          if (fJob) fJob.innerHTML = '';
-        }
-      });
-    }
-
-    // PROMINENT UNIFIED 3-MACHINE FLEET CARD #2: Local Workstation GPU (Full Parity!)
-    const locSig = JSON.stringify([lg.available, lg.gpu_name, lg.util_pct, lg.mem_used_mib, lg.temp_c, lg.power_w, lg.lock_holder, lg.latest_step_line, (lg.history || []).length]);
-    if (locSig !== lastFleetLocalSig) {
-      lastFleetLocalSig = locSig;
-      safeUpdateDom(() => {
-        const flTitle = document.getElementById('fleet-local-title');
-        const flBadge = document.getElementById('fleet-local-badge');
-        const flAgg = document.getElementById('fleet-local-agg');
-        const flGpus = document.getElementById('fleet-local-gpus');
-        const flSpark = document.getElementById('fleet-local-spark');
-        const flJob = document.getElementById('fleet-local-job');
-        const uP = lg.util_pct || 0;
-        if (flTitle) flTitle.textContent = `💻 Local ${lShort}`;
-        if (flBadge) {
-          flBadge.textContent = lg.lock_holder ? `LOCKED: ${lg.lock_holder.owner}` : (uP >= 40 ? 'ACTIVE · DASH 0 MB' : 'FREE · DASH 0 MB');
-          flBadge.className = 'badge ' + ((lg.lock_holder || uP >= 40) ? 'b-pass' : 'b-info');
-        }
-        if (lg.available) {
-          if (flAgg) {
-            flAgg.innerHTML = `
-              <span class="badge b-info">Util: ${esc(lg.util_str)}</span>
-              <span class="badge b-vio">VRAM: ${(lg.mem_used_mib / 1024).toFixed(1)} / ${(lg.mem_total_mib / 1024).toFixed(1)} GB</span>
-              ${lg.power_w != null ? `<span class="badge b-warn">${Math.round(lg.power_w)} W</span>` : ''}
-              <span class="badge b-pass">Dash: 0 MB</span>`;
-          }
-          if (flGpus) {
-            flGpus.innerHTML = renderGpuUnitBox({
-              index: 0,
-              gpu_name: lg.gpu_name,
-              short_name: lShort,
-              util_pct: lg.util_pct,
-              util_str: lg.util_str,
-              mem_used_mib: lg.mem_used_mib,
-              mem_total_mib: lg.mem_total_mib,
-              mem_pct: lg.mem_pct,
-              temp_c: lg.temp_c,
-              power_w: lg.power_w,
-            }, 'var(--cyan)');
-          }
-          const lHist = lg.history || [];
-          renderTelemetrySparkline(flSpark, [
-            { label: 'GPU Util%', color: '#38bdf8', width: 2.0, vals: lHist.map(h => h.util_pct || 0) },
-            { label: 'VRAM%', color: '#fbbf24', width: 1.6, dashed: true, vals: lHist.map(h => h.mem_pct || 0) },
-          ], `Live Telemetry (${lHist.length * 5}s window)`);
-          if (flJob) {
-            flJob.innerHTML = lg.latest_step_line
-              ? `<span class="badge b-info" style="white-space:normal;line-height:1.4">Latest Local: ${esc(lg.latest_step_line)}</span>`
-              : `<span class="sub">Local workstation GPU idle &amp; free (dashboard uses 0 MB GPU VRAM)</span>`;
-          }
-        } else {
-          if (flGpus) flGpus.innerHTML = `<div class="sub" style="padding:10px 0">${esc(lg.error || 'Polling local nvidia-smi...')}</div>`;
-          if (flSpark) flSpark.style.display = 'none';
-        }
-      });
-    }
-
-    // PROMINENT UNIFIED 3-MACHINE FLEET CARD #3: Colab Cloud GPU (Full Parity!)
-    const colSig = JSON.stringify([!!primarySess, f.balance_units, f.usage_rate_hr, primarySess ? primarySess.gpu_telemetry : null, primarySess ? primarySess.live_train : null]);
-    if (colSig !== lastFleetColabSig) {
-      lastFleetColabSig = colSig;
-      safeUpdateDom(() => {
-        const fcTitle = document.getElementById('fleet-colab-title');
-        const fcBadge = document.getElementById('fleet-colab-badge');
-        const fcAgg = document.getElementById('fleet-colab-agg');
-        const fcBody = document.getElementById('fleet-colab-body');
-        if (primarySess) {
-          const g = primarySess.gpu_telemetry || {};
-          const lt = primarySess.live_train || {};
-          const gShort = (g.gpu_name || primarySess.hardware || 'Cloud GPU').replace(/^NVIDIA\s+(GeForce\s+)?/i, '');
-          if (fcTitle) fcTitle.textContent = `☁️ Colab ${gShort} [${primarySess.name}]`;
-          if (fcBadge) { fcBadge.textContent = primarySess.ssh_ok ? 'SSH LIVE' : 'CONNECTING'; fcBadge.className = 'badge ' + (primarySess.ssh_ok ? 'b-pass' : 'b-warn'); }
-          if (fcAgg) {
-            fcAgg.innerHTML = `
-              <span class="badge b-pass">Balance: ${f.balance_units != null ? f.balance_units.toFixed(1) + ' CU' : '—'}</span>
-              ${f.usage_rate_hr != null ? `<span class="badge b-warn">${f.usage_rate_hr.toFixed(1)} CU/hr</span>` : ''}
-              ${lt.tok_per_sec ? `<span class="badge b-vio">${(lt.tok_per_sec / 1000).toFixed(1)}k tok/s</span>` : ''}`;
-          }
-          if (fcBody) {
-            fcBody.innerHTML = renderGpuUnitBox({
-              index: 0,
-              gpu_name: g.gpu_name || primarySess.hardware,
-              short_name: gShort,
-              util_pct: g.util_pct ?? 0,
-              util_str: g.util || '—',
-              mem_used_mib: g.mem_used_mib ?? 0,
-              mem_total_mib: g.mem_total_mib ?? 98304,
-              mem_pct: g.mem_pct ?? 0,
-              temp_c: g.temp_c,
-              power_w: g.power_w,
-            }, 'var(--emerald)');
-          }
-        } else {
-          if (fcTitle) fcTitle.textContent = '☁️ Colab Cloud GPU (Blackwell 96 GB)';
-          if (fcBadge) { fcBadge.textContent = 'STOPPED · 0.00 CU/hr'; fcBadge.className = 'badge b-pass'; }
-          if (fcAgg) {
-            fcAgg.innerHTML = `
-              <span class="badge b-pass">0 Active Cloud GPUs</span>
-              <span class="badge b-info">Balance: ${f.balance_units != null ? f.balance_units.toFixed(1) + ' CU' : '—'}</span>
-              <span class="badge b-vio">0.00 CU/hr</span>`;
-          }
-          if (fcBody) {
-            fcBody.innerHTML = `<div class="gpu-unit" style="margin-top:4px">
-              <div style="font-weight:700;color:var(--emerald);margin-bottom:6px">All Path A &amp; 125M Cloud Waves Synced Locally</div>
-              <div>&bull; <b>1.0B Head-to-Head:</b> HD-125M beat GPT-2-125M <b>20/20</b> val, <b>3.91&times;</b> OOD-8K PPL, monotone <code>lm-eval</code></div>
-              <div>&bull; <b>Triton 64K (0 OOM):</b> <b>3.30&times;</b> vs FA2, flat <b>456–463 MiB</b> O(1) decode peak</div>
-              <div>&bull; <b>7.2M Sudoku-Extreme:</b> <b>74.98%</b> (<code>N=10k</code>) + <b>46</b> Brain Evolution snapshots</div>
-            </div>`;
-          }
-        }
-      });
-    }
-
-    // In-place Remote Multi-GPU card inside collapsible Raw Logs drawer
-    const drRem = document.getElementById('drawer-remote-pill');
-    const remTitle = document.getElementById('remote-card-title');
-    const remBadge = document.getElementById('remote-state-badge');
-    const remHw = document.getElementById('remote-hw-bar');
-    const remLat = document.getElementById('remote-latest-line');
-    if (remTitle) remTitle.textContent = `⚡ ${rLabel} — Live Telemetry & RSI Log`;
-    if (rg.available && rGpus.length) {
-      const maxU = Math.max(...rGpus.map(g => g.util_pct || 0));
-      if (drRem) {
-        drRem.textContent = `${rLabel}: ` + rGpus.map(g => `G${g.index} ${g.util_str}`).join(' / ');
-        drRem.className = 'badge ' + (maxU >= 30 ? 'b-pass' : 'b-vio');
-      }
-      if (remBadge) {
-        remBadge.textContent = maxU >= 30 ? `TRAINING LIVE (${rGpus.length}× GPU)` : 'READY · SSH LIVE';
-        remBadge.className = 'badge ' + (maxU >= 30 ? 'b-pass' : 'b-info');
-      }
-      if (remHw) {
-        remHw.innerHTML = rGpus.map(g => {
-          const uP = Math.max(0, Math.min(100, g.util_pct || 0));
-          const mP = Math.max(0, Math.min(100, g.mem_pct || 0));
-          return `<span><b>GPU ${g.index}:</b> <span class="bar-bg" style="vertical-align:middle"><span class="bar-fill" style="width:${uP}%;background:var(--emerald)"></span></span> <b>${esc(g.util_str)}</b> &middot; VRAM <span class="bar-bg" style="vertical-align:middle"><span class="bar-fill" style="width:${mP}%;background:var(--violet)"></span></span> <b>${(g.mem_used_mib/1024).toFixed(1)}/${(g.mem_total_mib/1024).toFixed(0)} GB</b> &middot; ${g.temp_c!=null?Math.round(g.temp_c)+'°C':'—'}${g.power_w!=null?' · '+Math.round(g.power_w)+'W':''}</span>`;
-        }).join('');
-      }
-    } else if (drRem) {
-      drRem.textContent = rg.enabled === false ? 'Remote Multi-GPU: unset' : `${rLabel}: polling...`;
-      drRem.className = 'badge b-info';
-    }
-    if (remLat) {
-      const rLatHtml = rg.latest_step_line ? `<span class="badge b-pass">Latest: ${esc(rg.latest_step_line)}</span>` : '';
-      if (remLat.innerHTML !== rLatHtml) remLat.innerHTML = rLatHtml;
-    }
-    updateTermSmart(document.getElementById('remote-log-term'), rg.log_tail || '(Waiting for remote RSI log...)');
-
-    const kLocLbl = document.getElementById('kpi-local-lbl');
-    if (kLocLbl && lg.available) kLocLbl.textContent = `Local ${lShort} (CPU Dash = 0 MB)`;
-    document.getElementById('kpi-local-util').textContent = lg.available
-      ? `${lg.util_str} · ${(lg.mem_used_mib / 1024).toFixed(1)}/${(lg.mem_total_mib / 1024).toFixed(1)} GB`
-      : '—';
-    const lockMsg = lg.lock_holder
-      ? `GPULock: ${lg.lock_holder.owner} (PID ${lg.lock_holder.pid}) · ${lg.temp_c}°C`
-      : `GPULock: Free · ${lg.temp_c != null ? lg.temp_c + '°C' : ''} · Dash VRAM: 0 MB`;
-    document.getElementById('kpi-local-lock').textContent = lockMsg;
-
-    document.getElementById('kpi-units').textContent = f.balance_units != null
-      ? `${f.balance_units.toFixed(1)} CU (${f.usage_rate_hr != null ? f.usage_rate_hr.toFixed(1) + '/hr' : '0/hr'})`
-      : '—';
-    document.getElementById('kpi-pg-sub').textContent = `Playground CPU: ${pg.ready ? 'READY' : 'Loading...'} (CUDA_VISIBLE_DEVICES="")`;
-
-    // In-place scroll-safe updates for Collapsible Raw Hardware Telemetry & Terminal Logs!
-    const utilPct = Math.max(0, Math.min(100, lg.util_pct || 0));
-    const memPct = Math.max(0, Math.min(100, lg.mem_pct || 0));
-    const memCol = memPct > 80 ? 'var(--rose)' : (memPct > 55 ? 'var(--amber)' : 'var(--emerald)');
-    const drRtx = document.getElementById('drawer-rtx-pill');
-    if (drRtx && lg.available) {
-      drRtx.textContent = `RTX 4080: ${lg.util_str} | ${(lg.mem_used_mib / 1024).toFixed(1)}/${(lg.mem_total_mib / 1024).toFixed(1)} GB | ${Math.round(lg.temp_c)}°C`;
-      drRtx.className = 'badge ' + (utilPct >= 50 ? 'b-pass' : 'b-info');
-    }
-    const drColab = document.getElementById('drawer-colab-pill');
-    if (drColab) {
-      drColab.textContent = primarySess ? `Colab [${primarySess.name}]: LIVE` : `Colab: Stopped (0 CU/hr)`;
-      drColab.className = 'badge ' + (primarySess ? 'b-vio' : 'b-pass');
-    }
-
-    const lTitle = document.getElementById('local-card-title');
-    if (lTitle) lTitle.textContent = `Local ${lg.gpu_name || 'RTX 4080'} — Telemetry & Live Log`;
-    const lBadge = document.getElementById('local-lock-badge');
-    if (lBadge) {
-      lBadge.textContent = lg.lock_holder ? `LOCKED: ${lg.lock_holder.owner}` : (utilPct >= 40 ? 'GPU ACTIVE · DASH 0 MB' : 'IDLE · DASH 0 MB');
-      lBadge.className = 'badge ' + ((lg.lock_holder || utilPct >= 40) ? 'b-pass' : 'b-info');
-    }
-    const lHw = document.getElementById('local-hw-bar');
-    if (lHw) {
-      lHw.innerHTML = `
-        <span><b>Util:</b> <span class="bar-bg" style="vertical-align:middle"><span class="bar-fill" style="width:${utilPct}%;background:var(--cyan)"></span></span> <b>${esc(lg.util_str || '—')}</b></span>
-        <span><b>VRAM:</b> <span class="bar-bg" style="vertical-align:middle"><span class="bar-fill" style="width:${memPct}%;background:${memCol}"></span></span> <b>${lg.mem_used_mib != null ? Math.round(lg.mem_used_mib) + ' / ' + Math.round(lg.mem_total_mib) + ' MiB' : '—'}</b></span>
-        <span><b>Temp:</b> ${lg.temp_c != null ? lg.temp_c + '°C' : '—'}</span>
-        <span><b>Power:</b> ${lg.power_w != null ? lg.power_w + 'W' : '—'}</span>
-        <span class="badge b-pass">Dashboard VRAM: 0 MB</span>`;
-    }
-    const lLat = document.getElementById('local-latest-line');
-    if (lLat) {
-      const latTxt = lg.latest_step_line ? `<span class="badge b-vio">Latest: ${esc(lg.latest_step_line)}</span>` : '';
-      if (lLat.innerHTML !== latTxt) lLat.innerHTML = latTxt;
-    }
-    updateTermSmart(document.getElementById('local-log-term'), lg.log_tail || '(Waiting for local training logs...)');
-
-    const recentSig = JSON.stringify(lg.recent_results || []);
-    if (recentSig !== lastLocalRecentSig) {
-      lastLocalRecentSig = recentSig;
-      const rfBox = document.getElementById('local-recent-files');
-      const recentRows = (lg.recent_results || []).map(rf =>
-        `<tr><td><code>${esc(rf.path)}</code></td><td class="num">${rf.size_kb} KB</td><td class="num">${esc(rf.updated_utc)}</td></tr>`
-      ).join('');
-      if (rfBox) {
-        safeUpdateDom(() => {
-          rfBox.innerHTML = recentRows
-            ? `<div class="kpi-lbl">Recent Public SOTA, Reasoning Benchmarks &amp; RSI Result Writes</div><table><thead><tr><th>File</th><th class="num">Size</th><th class="num">Updated</th></tr></thead><tbody>${recentRows}</tbody></table>`
-            : '';
-        });
-      }
-    }
-
-    const cTitle = document.getElementById('colab-card-title');
-    const cBadge = document.getElementById('colab-state-badge');
-    const cSum = document.getElementById('colab-card-summary');
-    const cSumSig = JSON.stringify([!!primarySess, f.balance_units, primarySess ? primarySess.gpu_telemetry : null]);
-    if (cSumSig !== lastColabSummarySig) {
-      lastColabSummarySig = cSumSig;
-      safeUpdateDom(() => {
-        if (!primarySess) {
-          if (cTitle) cTitle.textContent = 'Colab Blackwell: Completed & Stopped (0 CU/hr)';
-          if (cBadge) { cBadge.textContent = '0 ACTIVE CLOUD GPUS'; cBadge.className = 'badge b-pass'; }
-          if (cSum) {
-            cSum.innerHTML = `All Path A &amp; Option 1 Blackwell 96 GB waves finished cleanly and the runtime has been terminated (<b>0.00 CU/hr</b>; remaining balance: <b>${f.balance_units != null ? f.balance_units.toFixed(1) + ' CU' : '—'}</b>).<br/>&bull; <b>1.0B Head-to-Head:</b> HD-125M beat GPT-2-125M <b>20/20</b> val, <b>3.91×</b> OOD-8K PPL, <b>100% monotone</b> <code>lm-eval</code>.<br/>&bull; <b>Triton 64K (0 OOM):</b> <b>3.30×</b> vs FA2, flat <b>456–463 MiB</b> decode peak.<br/>&bull; <b>7.2M Sudoku-Extreme:</b> <b>74.98%</b> (<code>N=10k</code>) + <b>46</b> Brain Evolution snapshots synced locally!`;
-          }
-        } else {
-          const g = primarySess.gpu_telemetry || {};
-          if (cTitle) cTitle.textContent = `[${primarySess.name}] ${g.gpu_name || primarySess.hardware}`;
-          if (cBadge) { cBadge.textContent = primarySess.ssh_ok ? 'SSH LIVE' : 'CONNECTING'; cBadge.className = 'badge ' + (primarySess.ssh_ok ? 'b-pass' : 'b-warn'); }
-          if (cSum) cSum.textContent = `Util ${g.util || '—'} · VRAM ${g.mem_used || '—'} / ${g.mem_total || '—'} · ${g.temp || '—'}°C`;
-        }
-      });
-    }
-    updateTermSmart(
-      document.getElementById('colab-log-term'),
-      primarySess ? (primarySess.log_tail || '(waiting for log output...)') : (f.raw_usage || 'Active assignments: 0 (0.00 CU/hr)')
-    );
-  } catch (e) {}
-}
-
-function renderTaskTables(containerId, tierMap) {
-  const el = document.getElementById(containerId);
-  const tasks = Object.keys(tierMap || {});
-  if (!tasks.length) {
-    el.innerHTML = '<div class="sub" style="padding:10px 0">Waiting for JSONL results to arrive... (auto-refreshes every 5s)</div>';
-    return;
-  }
-  const nice = {
-    csp_sudoku: '6×6 Hard Sudoku (OOD Exact Match ↑)',
-    graph_reasoning: '11×11 Braided Maze v2 (OOD Macro ↑)',
-    compositional_math_carry: 'Carry Math 4d→6d/8d (OOD Exact ↑)',
-    s5_group: 'S5 Group NC¹ (OOD Macro ↑)',
-    language_modeling: 'TinyStories LM (OOD-512 PPL ↓)',
-    sudoku9x9: '9×9 Hard / Extreme Sudoku (OOD Exact ↑)',
-    maze30x30: '30×30 Hard Maze Public Benchmark (OOD Exact ↑)',
-    frontier_lm: 'Frontier FineWeb-Edu LM (PPL ↓)'
-  };
-  el.innerHTML = tasks.map(t => {
-    const rows = tierMap[t] || [];
-    const isLm = rows[0]?.is_lm;
-    return `<div style="background:var(--card2);border:1px solid var(--border);border-radius:11px;padding:12px;overflow-x:auto">
-      <h3>${nice[t] || t}</h3>
-      <table>
-        <thead><tr><th>Model</th><th class="num">S</th><th class="num">ID-Test</th><th class="num">Best 1D OOD</th><th class="num">Best 2D (K,T)</th><th class="num">T=64</th><th class="num">VRAM</th></tr></thead>
-        <tbody>
-          ${rows.map(r => {
-            const hl = r.model.includes('HyperDelta') ? 'hl' : '';
-            const c2d = r.ood_2d_mean != null ? `${fmtMetric(r.ood_2d_mean, r.ood_2d_std, isLm)} <span class="sub">${esc(r.ood_2d_cfg)}</span>` : '<span class="sub">—</span>';
-            return `<tr class="${hl}">
-              <td>${esc(r.model)}</td>
-              <td class="num">${r.n_seeds}</td>
-              <td class="num">${fmtMetric(r.id_mean, r.id_std, isLm)}</td>
-              <td class="num">${fmtMetric(r.ood_1d_mean, r.ood_1d_std, isLm)}</td>
-              <td class="num">${c2d}</td>
-              <td class="num">${fmtMetric(r.t64_mean, 0, isLm)}</td>
-              <td class="num">${r.max_vram_mb != null ? Math.round(r.max_vram_mb) + 'M' : '—'}</td>
-            </tr>`;
-          }).join('')}
-        </tbody>
-      </table>
-    </div>`;
-  }).join('');
-}
-
+/* =================================================================== */
+/* TABS 4 & 5: SCOREBOARD TABLES + FIGURES GALLERY                     */
+/* =================================================================== */
 async function pollScoreboard() {
   try {
     const r = await fetch('/api/scoreboard');
     const d = await r.json();
-    document.getElementById('sb-ts').textContent = 'Updated: ' + (d.updated_utc || '');
+    SCOREBOARD_DATA = d;
 
-    // Diff-guard the entire scoreboard payload (excluding updated_utc) -> ZERO DOM rewrites & ZERO scroll-jump when unchanged!
-    const sbCopy = Object.assign({}, d, { updated_utc: '' });
-    const sbSig = JSON.stringify(sbCopy);
-    if (sbSig === lastScoreboardSig) return;
-    lastScoreboardSig = sbSig;
-
-    safeUpdateDom(() => {
-    // Pipeline stage banner
-    document.getElementById('pipeline-box').innerHTML = (d.pipeline_stages || []).map(st => `
-      <div class="card" style="padding:13px 15px">
-        <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;margin-bottom:5px">
-          <b style="font-size:13px">${esc(st.label)}</b><span class="badge ${esc(st.badge)}">${esc(st.status)}</span>
-        </div>
-        <div class="sub">${esc(st.detail)}</div>
-      </div>`).join('');
-
-    // Public External Leaderboards (Sudoku-Extreme & Maze-30x30)
-    const pub = d.public_leaderboards || {};
-    document.getElementById('sb-public').innerHTML = ['sudoku_extreme', 'maze_30x30'].map(k => {
-      const lb = pub[k];
-      if (!lb) return '';
-      const rows = (lb.entries || []).map(e => {
-        const isPending = e.score_pct === null || e.score_pct === undefined;
-        const rowCls = e.is_ours ? (isPending ? 'ours-pending' : 'hl') : '';
-        const bCls = e.is_live ? (e.is_ours ? 'b-pass' : 'b-info') : (isPending ? (e.is_ours ? 'b-vio' : 'b-warn') : 'b-info');
-        let scoreCell;
-        if (isPending) {
-          scoreCell = `<span class="badge ${e.is_ours ? 'b-vio' : 'b-warn'}">${esc(e.status)}</span>`;
-        } else {
-          const w = Math.max(2, Math.min(100, e.score_pct));
-          const col = e.is_ours ? 'var(--emerald)' : (e.score_pct > 0 ? 'var(--cyan)' : 'var(--rose)');
-          scoreCell = `<span class="bar-wrap"><span class="bar-bg"><span class="bar-fill" style="width:${w}%;background:${col}"></span></span><b>${e.score_pct.toFixed(1)}%</b></span>`;
-        }
-        return `<tr class="${rowCls}">
-          <td>${esc(e.model)}<div class="sub" style="font-size:10.5px">${esc(e.source)}</div></td>
-          <td class="num">${esc(e.params)}</td>
-          <td class="num">${scoreCell}</td>
-          <td class="num">${isPending ? '' : `<span class="badge ${bCls}">${esc(e.status)}</span>`}</td>
-        </tr>`;
-      }).join('');
-      return `<div style="background:var(--card2);border:1px solid var(--border);border-radius:11px;padding:13px;overflow-x:auto">
-        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px">
-          <h3 style="margin:0">${esc(lb.title)}</h3>
-          <span class="badge ${lb.has_live_7m ? 'b-pass' : (lb.has_live_results ? 'b-info' : 'b-warn')}">${lb.has_live_7m ? '13M + 7M LIVE' : (lb.has_live_results ? '13M LIVE · 7M NEXT' : 'QUEUED')}</span>
-        </div>
-        <table>
-          <thead><tr><th>Model</th><th class="num">Params</th><th class="num">Exact Match (0 CoT)</th><th class="num">Tag</th></tr></thead>
-          <tbody>${rows}</tbody>
-        </table>
-      </div>`;
-    }).join('');
-
-    // Track 2: Latent AlphaZero Bounded RSI (Round 0 -> 3) Live Tracker right under Sudoku-Extreme!
-    const rsi = d.latent_alphazero_rsi || {};
-    const rsiEl = document.getElementById('sb-rsi-box');
-    if (rsiEl) {
-      const rounds = rsi.rounds || [];
-      const f10 = rsi.final_10k;
-      const badgeCls = rsi.has_live_rounds ? 'b-pass' : 'b-vio';
-      const badgeTxt = f10
-        ? `FINAL N=10k: ${f10.exact_match_pct.toFixed(2)}% (${f10.gap_vs_trm_pp >= 0 ? '+' : ''}${f10.gap_vs_trm_pp.toFixed(2)}pp vs TRM!)`
-        : (rsi.has_live_rounds ? `LIVE RSI · ${rounds.filter(r => r.round >= 1).length} ROUNDS COMPLETE` : 'ACTIVE SELF-PLAY (5s POLL)');
-      const waitNote = !rsi.has_live_rounds
-        ? `<div class="sub" style="margin-bottom:8px;font-size:11.5px"><span class="badge b-vio" style="margin-right:6px">0 HUMAN LABELS · 0 CoT</span> Self-play loop (<code>@architect-a</code>, Local RTX 4080): 4,000 unlabeled puzzles/round &rarr; deep <code>(K=16, T_max=256)</code> search &rarr; exact 27-unit verifier filter &rarr; distill into <code>7.2M</code> EMA weights. Auto-populates live from <code>${esc(rsi.source_file)}</code> every 5s!</div>`
-        : `<div class="sub" style="margin-bottom:8px;font-size:11.5px"><span class="badge b-pass" style="margin-right:6px">ZERO-HUMAN-LABEL SELF-PLAY LIVE</span> Strictly verified by 27-unit Sudoku rules ONLY (0 ground-truth labels on unlabeled pool, 0 CoT tokens). Target: <b>TRM 7M (87.4%)</b>!</div>`;
-      const rRows = rounds.map(r => {
-        const solTxt = r.round === 0
-          ? '<span class="sub">Baseline (0 self-play)</span>'
-          : (r.is_consolidation
-              ? '<span class="sub">25k Pool Polish (0 new labels)</span>'
-              : (r.unlabeled_solved != null
-                  ? `<b>${r.unlabeled_solved.toLocaleString()}</b>${r.unlabeled_queried ? ' / ' + r.unlabeled_queried.toLocaleString() : ''}${r.solve_rate_pct != null ? ' <span class="sub">(' + r.solve_rate_pct.toFixed(1) + '%)</span>' : ''}`
-                  : '<span class="sub">—</span>'));
-        const poolTxt = r.verified_pool_size != null ? `<b>${r.verified_pool_size.toLocaleString()}</b>` : '<span class="sub">—</span>';
-        const fastTxt = r.fast_em_pct != null ? `${r.fast_em_pct.toFixed(2)}%` : '<span class="sub">—</span>';
-        const deepTxt = r.deep_em_pct != null ? `<b style="color:var(--emerald)">${r.deep_em_pct.toFixed(2)}%</b>${r.deep_avg_T != null ? ' <span class="sub">(T=' + r.deep_avg_T + ')</span>' : ''}` : '<span class="sub">—</span>';
-        const n10Txt = r.eval_10k_em_pct != null ? `<b style="color:var(--cyan)">${r.eval_10k_em_pct.toFixed(2)}%</b>` : '<span class="sub">—</span>';
-        let gapCell = '<span class="sub">—</span>';
-        if (r.gap_vs_trm_pp != null) {
-          const beat = r.gap_vs_trm_pp >= 0;
-          gapCell = `<span class="badge ${beat ? 'b-pass' : 'b-warn'}">${beat ? '+' : ''}${r.gap_vs_trm_pp.toFixed(2)} pp${beat ? ' BEATS TRM!' : ''}</span>`;
-        }
-        return `<tr class="${r.round >= 1 ? 'hl' : ''}">
-          <td><b>${esc(r.label)}</b></td>
-          <td class="num">${solTxt}</td>
-          <td class="num">${poolTxt}</td>
-          <td class="num">${fastTxt}</td>
-          <td class="num">${deepTxt}</td>
-          <td class="num">${n10Txt}</td>
-          <td class="num">${gapCell}</td>
-        </tr>`;
-      }).join('');
-      const finalRow = (f10 && !rounds.some(r => r.eval_10k_em_pct === f10.exact_match_pct && r.round >= 1))
-        ? `<tr class="hl">
-            <td><b>Final Self-Improved (N=${f10.n_examples.toLocaleString()} Official CSV)</b></td>
-            <td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">—</td>
-            <td class="num"><b style="color:var(--emerald)">${f10.exact_match_pct.toFixed(2)}%</b></td>
-            <td class="num"><span class="badge ${f10.gap_vs_trm_pp >= 0 ? 'b-pass' : 'b-warn'}">${f10.gap_vs_trm_pp >= 0 ? '+' : ''}${f10.gap_vs_trm_pp.toFixed(2)} pp</span></td>
-          </tr>`
-        : '';
-      rsiEl.innerHTML = `
-        <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px">
-          <h3 style="margin:0;color:var(--violet)">&#129504; Our Model Getting Smarter Each Self-Play Round (Before RSI &rarr; After Round 6 Final)</h3>
-          <span class="badge ${badgeCls}">${badgeTxt}</span>
-        </div>
-        ${waitNote}
-        <div class="chart-wrap" style="margin-bottom:10px">
-          <div id="chart-rsi-traj-t2"></div>
-          <div id="tip-rsi-traj-t2" class="chart-tip"></div>
-        </div>
-        <table>
-          <thead>
-            <tr>
-              <th>Round</th>
-              <th class="num">Puzzles Solved On Its Own</th>
-              <th class="num">Total Training Pool</th>
-              <th class="num">OURS Fast (32 loops)</th>
-              <th class="num">OURS Deep (256 loops)</th>
-              <th class="num">10,000-Puzzle Check</th>
-              <th class="num">vs. Other Paper: TRM #1 (87.4%)</th>
-            </tr>
-          </thead>
-          <tbody>${rRows}${finalRow}</tbody>
-        </table>`;
-      if (CURVES_DATA && CURVES_DATA.rsi_live) {
-        renderRsiTrajectoryChart('chart-rsi-traj-t2', 'tip-rsi-traj-t2', CURVES_DATA.rsi_live);
-      }
-    }
-
-    // Public External Leaderboards 3 & 4 (DeepMind Chomsky Hierarchy OOD & Stanford Zoology MQAR)
-    const sota = d.public_sota_leaderboards || {};
-    const sotaOrder = [
-      { key: 'chomsky', num: '3.' },
-      { key: 'mqar', num: '4.' }
-    ];
-    document.getElementById('sb-public-sota').innerHTML = sotaOrder.map(spec => {
-      const lb = sota[spec.key];
-      if (!lb) return '';
-      const cols = lb.columns || [];
-      const rows = lb.rows || [];
-      const badgeCls = lb.has_live_results ? 'b-pass' : (lb.published_loaded ? 'b-info' : 'b-vio');
-      const badgeTxt = lb.has_live_results ? 'LIVE + PUBLISHED' : (lb.published_loaded ? 'PUBLISHED LOADED · LIVE NEXT' : 'WAITING FOR REFS (5s SCAN)');
-      const waitBanner = lb.waiting_msg
-        ? `<div style="background:rgba(167,139,250,.10);border:1px dashed rgba(167,139,250,.45);border-radius:9px;padding:10px 12px;margin-bottom:10px;font-size:12px;color:var(--text)">
-             <span class="badge b-vio" style="margin-right:6px">AUTO-LOAD</span> ${esc(lb.waiting_msg)}
-           </div>`
-        : '';
-      const metaFoot = (lb.citation || lb.protocol)
-        ? `<div class="sub" style="margin-bottom:8px;font-size:11px">${esc(lb.citation)}${lb.citation && lb.protocol ? ' · ' : ''}${esc(lb.protocol)}</div>`
-        : '';
-      const colHeaders = cols.map(c => `<th class="num">${esc(c.label)}</th>`).join('');
-      const bodyRows = rows.map(r => {
-        const isPending = r.macro_pct === null || r.macro_pct === undefined;
-        const rowCls = r.is_ours ? (isPending ? 'ours-pending' : 'hl') : '';
-        const bCls = r.is_live ? (r.is_ours ? 'b-pass' : 'b-info') : (isPending ? 'b-vio' : 'b-info');
-        let macroCell;
-        if (isPending) {
-          macroCell = `<span class="badge b-vio">${esc(r.status)}</span>`;
-        } else {
-          const w = Math.max(2, Math.min(100, r.macro_pct));
-          const col = r.is_ours ? 'var(--emerald)' : (r.macro_pct >= 50 ? 'var(--cyan)' : 'var(--amber)');
-          macroCell = `<span class="bar-wrap"><span class="bar-bg"><span class="bar-fill" style="width:${w}%;background:${col}"></span></span><b>${r.macro_pct.toFixed(1)}%</b></span>`;
-        }
-        const taskCells = cols.map(c => {
-          const v = (r.scores || {})[c.key];
-          return `<td class="num">${v !== undefined && v !== null ? Number(v).toFixed(1) + '%' : '<span class="sub">—</span>'}</td>`;
-        }).join('');
-        return `<tr class="${rowCls}">
-          <td>${esc(r.model)}<div class="sub" style="font-size:10.5px">${esc(r.source)}</div></td>
-          ${taskCells}
-          <td class="num">${macroCell}</td>
-          <td class="num">${isPending ? '' : `<span class="badge ${bCls}">${esc(r.status)}</span>`}</td>
-        </tr>`;
-      }).join('');
-      return `<div style="background:var(--card2);border:1px solid var(--border);border-radius:11px;padding:13px;overflow-x:auto">
-        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px">
-          <h3 style="margin:0">${spec.num} ${esc(lb.title)}</h3>
-          <span class="badge ${badgeCls}">${badgeTxt}</span>
-        </div>
-        ${metaFoot}
-        ${waitBanner}
-        <table>
-          <thead><tr><th>Model</th>${colHeaders}<th class="num">Macro OOD ↑</th><th class="num">Tag</th></tr></thead>
-          <tbody>${bodyRows}</tbody>
-        </table>
-      </div>`;
-    }).join('');
-
-    // Audited Head-to-Head 1.0B Iso-Token HyperDelta-125M vs Matched 12L GPT-2-125M (lm-eval + 2K->8K Extrapolation)
-    const h2h = d.chinchilla_125m_h2h;
-    const h2hCard = document.getElementById('sb-chinchilla-h2h-card');
-    if (h2h && ((h2h.lm_eval_rows || []).length || (h2h.extrap_rows || []).length)) {
-      h2hCard.style.display = 'block';
-      const exRows = (h2h.extrap_rows || []).map(r => `<tr class="${r.is_ours && r.T === 8 ? 'hl' : ''}">
-        <td>${esc(r.model)}</td>
-        <td class="num"><b>T=${r.T}</b></td>
-        <td class="num">${r.id_2048_ppl != null ? r.id_2048_ppl.toFixed(2) : '—'}</td>
-        <td class="num">${r.ood_4096_ppl != null ? r.ood_4096_ppl.toFixed(2) : '—'}</td>
-        <td class="num" style="${r.is_ours ? 'color:var(--emerald);font-weight:800' : 'color:var(--rose);font-weight:700'}">${r.ood_8192_ppl != null ? r.ood_8192_ppl.toFixed(2) : '—'}</td>
-        <td class="num">${r.ood_8192_bpb != null ? r.ood_8192_bpb.toFixed(4) : '—'}</td>
-      </tr>`).join('');
-      const lmRows = (h2h.lm_eval_rows || []).map(r => `<tr class="${r.is_ours && (r.T === 8 || r.T === 16) ? 'hl' : ''}">
-        <td>${esc(r.model)}</td>
-        <td class="num"><b>T=${r.T}</b></td>
-        <td class="num" style="${r.is_ours && r.T === 8 ? 'color:var(--emerald);font-weight:800' : ''}">${r.wt2_ppl != null ? r.wt2_ppl.toFixed(2) : '—'}</td>
-        <td class="num" style="${r.is_ours && r.T === 8 ? 'color:var(--emerald);font-weight:800' : ''}">${r.wt103_ppl != null ? r.wt103_ppl.toFixed(2) : '—'}</td>
-        <td class="num">${r.lambada_ppl != null ? r.lambada_ppl.toFixed(1) : '—'} / <b>${r.lambada_acc != null ? r.lambada_acc.toFixed(2) + '%' : '—'}</b></td>
-        <td class="num">${r.hellaswag_norm != null ? r.hellaswag_norm.toFixed(2) + '%' : '—'}</td>
-        <td class="num">${r.piqa_acc != null ? r.piqa_acc.toFixed(2) + '%' : '—'}</td>
-        <td class="num">${r.arc_easy_acc != null ? r.arc_easy_acc.toFixed(2) + '%' : '—'}</td>
-        <td class="num">${r.winogrande_acc != null ? r.winogrande_acc.toFixed(2) + '%' : '—'}</td>
-        <td class="num"><span class="badge ${r.is_ours && r.T >= 2 ? 'b-pass' : 'b-info'}">${r.avg5_std != null ? r.avg5_std.toFixed(2) + '%' : '—'}</span></td>
-      </tr>`).join('');
-      document.getElementById('sb-chinchilla-h2h').innerHTML = `
-        <div class="live-stat-strip" style="margin-bottom:10px">
-          <span class="badge b-pass">OOD-8192 (4×): 29.36 vs 114.93 PPL (3.91× lower / -85.57 PPL!)</span>
-          <span class="badge b-pass">LAMBADA (T=8): 320.1 vs 807.9 PPL (2.52× lower) &amp; 20.10% vs 15.52% (+4.58pp, z=6.09)</span>
-          <span class="badge b-vio">Silent Thinking Crossover (0 CoT): 39.24% (T=1) &rarr; 40.27% (T=2, beats GPT-2 40.12%!) &rarr; 40.85% (T=16)</span>
-          <span class="badge b-info">WT-2: 61.31 vs 68.76 (-7.45) &middot; WT-103: 90.45 vs 97.54 (-7.09)</span>
-        </div>
-        <div class="grid-2" style="margin-bottom:12px">
-          <div style="background:var(--card2);border:1px solid var(--border);border-radius:11px;padding:12px;overflow-x:auto">
-            <h3>FineWeb-Edu 1.0B — Zero-Shot 2K &rarr; 4K &rarr; 8K Extrapolation (PPL &darr;)</h3>
+    const h2h = d.chinchilla_125m_h2h || {};
+    const tb = d.triton_bench || {};
+    const tSig = JSON.stringify([h2h, tb]);
+    if (tSig !== last125mTableSig) {
+      last125mTableSig = tSig;
+      safeUpdateDom(() => {
+        const exRows = (h2h.extrap_rows || []).map(row => `<tr class="${row.is_ours && row.T === 8 ? 'row-hl' : ''}">
+          <td>${esc(row.model)}</td>
+          <td class="num">T=${row.T}</td>
+          <td class="num">${row.id_2048_ppl != null ? row.id_2048_ppl.toFixed(2) : '—'}</td>
+          <td class="num">${row.ood_4096_ppl != null ? row.ood_4096_ppl.toFixed(2) : '—'}</td>
+          <td class="num" style="font-weight:700;color:${row.is_ours ? 'var(--emerald)' : 'var(--rose)'}">${row.ood_8192_ppl != null ? row.ood_8192_ppl.toFixed(2) : '—'}</td>
+        </tr>`).join('');
+        const lmRows = (h2h.lm_eval_rows || []).map(row => `<tr class="${row.is_ours && row.T >= 8 ? 'row-hl' : ''}">
+          <td>${esc(row.model)}</td>
+          <td class="num">T=${row.T}</td>
+          <td class="num">${row.wt2_ppl != null ? row.wt2_ppl.toFixed(2) : '—'}</td>
+          <td class="num">${row.wt103_ppl != null ? row.wt103_ppl.toFixed(2) : '—'}</td>
+          <td class="num">${row.lambada_acc != null ? row.lambada_acc.toFixed(2) + '%' : '—'}</td>
+          <td class="num"><b>${row.avg5_std != null ? row.avg5_std.toFixed(2) + '%' : '—'}</b></td>
+        </tr>`).join('');
+        document.getElementById('lm125-h2h-tbl').innerHTML = `<div class="grid-2">
+          <div>
             <table>
-              <thead><tr><th>Model (1.0B Iso-Token)</th><th class="num">Depth</th><th class="num">ID-2048 &darr;</th><th class="num">OOD-4096 &darr;</th><th class="num">OOD-8192 &darr;</th><th class="num">8K BPB &darr;</th></tr></thead>
+              <thead><tr><th>Model (1.0B Iso-Token)</th><th class="num">Depth</th><th class="num">2K &darr;</th><th class="num">4K &darr;</th><th class="num">8K OOD &darr;</th></tr></thead>
               <tbody>${exRows}</tbody>
             </table>
           </div>
-          <div style="background:var(--card2);border:1px solid var(--border);border-radius:11px;padding:12px;overflow-x:auto">
-            <h3>Official EleutherAI <code>lm-eval</code> + Full <code>WikiText-103</code> (Zero CoT)</h3>
+          <div>
             <table>
-              <thead><tr><th>Model</th><th class="num">T</th><th class="num">WT-2 &darr;</th><th class="num">WT-103 &darr;</th><th class="num">LAMBADA ppl/acc</th><th class="num">HS norm</th><th class="num">PIQA</th><th class="num">ARC-e</th><th class="num">WG</th><th class="num">5-Task Avg &uarr;</th></tr></thead>
+              <thead><tr><th>Model</th><th class="num">T</th><th class="num">WT-2 &darr;</th><th class="num">WT-103 &darr;</th><th class="num">LAMBADA</th><th class="num">5-Task Avg &uarr;</th></tr></thead>
               <tbody>${lmRows}</tbody>
             </table>
           </div>
-        </div>
-        <div class="sub" style="font-size:11px">Disclosure (<code>#632</code> audited): <code>S=1 [SCREENING]</code>, identical <code>1,000,341,504</code> tok / <code>969,152</code> docs (<code>zero_overlap=True</code>), <code>HD</code> trained over <code>T&in;[1..8]</code> (<code>6.36h</code> vs <code>2.79h</code>) with <code>123.48M</code> non-embed (<code>-1.45%</code> vs <code>GPT-2 125.26M</code>) and <code>200.67M</code> total tied-emb params vs <code>170.29M</code>.</div>`;
-    } else {
-      h2hCard.style.display = 'none';
-    }
-
-    // Audited Custom Fused Triton H-DeltaScan vs FlashAttention-2 (1K -> 64K, 0 OOM!) Showcase Table
-    const tb = d.triton_bench;
-    const tbCard = document.getElementById('sb-triton-card');
-    if (tb && tb.rows && tb.rows.length) {
-      tbCard.style.display = 'block';
-      const r64 = tb.rows[tb.rows.length - 1] || {};
-      const fmtMs = v => (v !== null && v !== undefined) ? `${Number(v).toFixed(2)} ms` : '<span class="sub">—</span>';
-      const fmtMb = v => (v !== null && v !== undefined) ? `${Number(v) >= 100 ? Math.round(v).toLocaleString() : Number(v).toFixed(1)} MiB` : '<span class="sub">—</span>';
-      document.getElementById('sb-triton-bench').innerHTML = `
-        <div class="live-stat-strip" style="margin-bottom:10px">
-          <span class="badge b-pass">Op @64K: ${r64.op_vs_fa2_speedup ? r64.op_vs_fa2_speedup.toFixed(2) + '×' : '3.30×'} faster than FlashAttn-2 (${r64.op_vs_py_speedup ? r64.op_vs_py_speedup.toFixed(1) + '×' : '89.9×'} vs PyTorch WY)</span>
-          <span class="badge b-pass">125M Prefill @64K: ${r64.pf_vs_gpt2_speedup ? r64.pf_vs_gpt2_speedup.toFixed(2) + '×' : '1.51×'} faster than GPT-2 FA2</span>
-          <span class="badge b-vio">1-Tok Decode @64K (0 OOM T=1..8!): ${r64.dec_vs_gpt2_speedup ? r64.dec_vs_gpt2_speedup.toFixed(2) + '×' : '2.27×'} faster &amp; ${r64.dec_vs_gpt2_mem_x ? Math.round(r64.dec_vs_gpt2_mem_x) + '×' : '472×'} smaller state</span>
-          <span class="badge b-pass">Flat O(1) Decode Peak VRAM: ${r64.dec_hd_t1_vram ? Math.round(r64.dec_hd_t1_vram) : 456}&ndash;${r64.dec_hd_t8_vram ? Math.round(r64.dec_hd_t8_vram) : 463} MiB (${r64.dec_vram_vs_gpt2_x ? r64.dec_vram_vs_gpt2_x.toFixed(2) + '×' : '7.19×'} &lt; GPT-2, ${r64.dec_vram_vs_hug_x ? r64.dec_vram_vs_hug_x.toFixed(2) + '×' : '16.06×'} &lt; Huginn!)</span>
-          <span class="badge b-info">Parity: ${tb.parity_passed ? '5/5 PASS' : 'CHECK'} (fp32 bwd ${tb.fp32_bwd_rel != null ? tb.fp32_bwd_rel.toExponential(2) : '—'})</span>
-        </div>
-        <div style="overflow-x:auto">
-          <table>
-            <thead>
-              <tr>
-                <th>Seq <code>N</code></th>
-                <th class="num">Triton Op<br/><span style="font-weight:400">fwd / fwd+bwd</span></th>
-                <th class="num">FlashAttn-2<br/><span style="font-weight:400">fwd / fwd+bwd</span></th>
-                <th class="num">Op vs FA2</th>
-                <th class="num">125M Prefill<br/><span style="font-weight:400">HD T1/T2 vs GPT2 / Hug</span></th>
-                <th class="num">1-Tok Decode Latency &amp; State<br/><span style="font-weight:400">HD T1 / T4 (iso-GPT2!) / T8 vs GPT2 / Hug</span></th>
-                <th class="num">Decode Peak VRAM (O(1) Flat!)<br/><span style="font-weight:400">HD T1..T8 vs GPT2 / Hug</span></th>
-              </tr>
-            </thead>
-            <tbody>
-              ${tb.rows.map(row => {
-                const isWin = (row.op_vs_fa2_speedup || 0) >= 1.0;
-                const spCls = isWin ? 'b-pass' : 'b-info';
-                return `<tr class="${row.seq_len >= 32768 ? 'hl' : ''}">
-                  <td><b>${esc(row.seq_lbl)}</b></td>
-                  <td class="num"><b style="color:var(--emerald)">${fmtMs(row.op_triton_fwd_ms)} / ${fmtMs(row.op_triton_fwdbwd_ms)}</b></td>
-                  <td class="num">${fmtMs(row.op_fa2_fwd_ms)} / ${fmtMs(row.op_fa2_fwdbwd_ms)}</td>
-                  <td class="num"><span class="badge ${spCls}">${row.op_vs_fa2_speedup != null ? row.op_vs_fa2_speedup.toFixed(2) + '×' : '—'}</span></td>
-                  <td class="num"><b style="color:var(--emerald)">${row.pf_hd_t1_ms != null ? row.pf_hd_t1_ms.toFixed(1) : '—'} / ${row.pf_hd_t2_ms != null ? row.pf_hd_t2_ms.toFixed(1) : '—'}</b> vs ${row.pf_gpt2_ms != null ? row.pf_gpt2_ms.toFixed(1) : '—'} / ${row.pf_huginn_ms != null ? row.pf_huginn_ms.toFixed(0) : '—'} ms</td>
-                  <td class="num"><b style="color:var(--emerald)">${row.dec_hd_t1_ms != null ? row.dec_hd_t1_ms.toFixed(2) : '—'} / ${row.dec_hd_t4_ms != null ? row.dec_hd_t4_ms.toFixed(2) : '—'} / ${row.dec_hd_t8_ms != null ? row.dec_hd_t8_ms.toFixed(2) : '—'} ms</b> (${fmtMb(row.dec_hd_t1_mb)}) vs ${row.dec_gpt2_ms != null ? row.dec_gpt2_ms.toFixed(2) : '—'} ms (${fmtMb(row.dec_gpt2_mb)}) / ${row.dec_huginn_ms != null ? row.dec_huginn_ms.toFixed(2) : '—'} ms</td>
-                  <td class="num"><span class="badge b-pass">${row.dec_hd_t1_vram != null ? Math.round(row.dec_hd_t1_vram) : '—'}&ndash;${row.dec_hd_t8_vram != null ? Math.round(row.dec_hd_t8_vram) : '—'} MiB</span> vs ${fmtMb(row.dec_gpt2_vram)} / ${fmtMb(row.dec_huginn_vram)}</td>
-                </tr>`;
-              }).join('')}
-            </tbody>
-          </table>
         </div>`;
-    } else {
-      tbCard.style.display = 'none';
+
+        const fmtMs = v => v != null ? `${Number(v).toFixed(2)} ms` : '—';
+        document.getElementById('lm125-triton-tbl').innerHTML = `<table>
+          <thead><tr>
+            <th>Seq N</th>
+            <th class="num">Triton Op (fwd+bwd)</th>
+            <th class="num">FlashAttn-2 (fwd+bwd)</th>
+            <th class="num">Speedup vs FA2</th>
+            <th class="num">1-Tok Decode (HD T1 vs GPT-2)</th>
+            <th class="num">Decode Peak VRAM (HD O(1) vs GPT-2)</th>
+          </tr></thead>
+          <tbody>${(tb.rows || []).map(row => `<tr class="${row.seq_len >= 32768 ? 'row-hl' : ''}">
+            <td class="mono"><b>${esc(row.seq_lbl)}</b></td>
+            <td class="num" style="color:var(--emerald)"><b>${fmtMs(row.op_triton_fwdbwd_ms)}</b></td>
+            <td class="num">${fmtMs(row.op_fa2_fwdbwd_ms)}</td>
+            <td class="num"><span class="pill ${(row.op_vs_fa2_speedup || 0) >= 1 ? 'pill-ok' : 'pill-idle'}">${row.op_vs_fa2_speedup != null ? row.op_vs_fa2_speedup.toFixed(2) + '×' : '—'}</span></td>
+            <td class="num">${fmtMs(row.dec_hd_t1_ms)} vs ${fmtMs(row.dec_gpt2_ms)}</td>
+            <td class="num"><b>${row.dec_hd_t1_vram != null ? Math.round(row.dec_hd_t1_vram) + '–' + Math.round(row.dec_hd_t8_vram) + ' MiB' : '—'}</b> vs ${row.dec_gpt2_vram != null ? Math.round(row.dec_gpt2_vram).toLocaleString() + ' MiB' : '—'}</td>
+          </tr>`).join('')}</tbody>
+        </table>`;
+      });
     }
 
-    document.getElementById('pillars-box').innerHTML = (d.pillars || []).map(p => {
-      const cls = p.status === 'PASS' ? 'b-pass' : 'b-warn';
-      return `<div class="pillar-card">
-        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
-          <b>${esc(p.id)}: ${esc(p.name)}</b><span class="badge ${cls}">${esc(p.status)}</span>
-        </div>
-        <div class="sub">${esc(p.detail)}</div>
-      </div>`;
-    }).join('');
-
-    renderTaskTables('sb-3m', d.tier_3m);
-    renderTaskTables('sb-13m', d.tier_13m);
-
-    // Render dedicated Frontier 50M & 125M FineWeb-Edu tables (with exact ID-1024 / OOD-2048 / OOD-4096 / O(1) KV-Cache!)
-    const flm = d.frontier_lm_tables || {};
-    const flmKeys = Object.keys(flm);
-    if (flmKeys.length) {
-      document.getElementById('sb-frontier').innerHTML = flmKeys.map(k => {
-        const blk = flm[k];
-        return `<div style="background:var(--card2);border:1px solid var(--border);border-radius:11px;padding:12px;margin-bottom:12px;overflow-x:auto">
-          <h3>${esc(blk.title)}</h3>
-          <table>
-            <thead><tr><th>Model</th><th class="num">Params</th><th class="num">ID-1024 ↓</th><th class="num">OOD-2048 ↓</th><th class="num">OOD-4096 ↓</th><th class="num">KV-Cache (bf16)</th></tr></thead>
-            <tbody>
-              ${(blk.rows || []).map(r => `<tr class="${r.is_ours ? 'hl' : ''}">
-                <td>${esc(r.model)}</td>
-                <td class="num">${r.params_m}M</td>
-                <td class="num">${r.id_1024 != null ? r.id_1024.toFixed(2) : '—'}</td>
-                <td class="num">${r.ood_2048 != null ? r.ood_2048.toFixed(2) : '—'}</td>
-                <td class="num" style="${r.is_ours ? 'color:var(--emerald);font-weight:800' : ''}">${r.ood_4096 != null ? r.ood_4096.toFixed(2) : '—'}</td>
-                <td class="num"><span class="badge ${r.is_ours ? 'b-pass' : 'b-warn'}">${esc(r.kv_cache)}</span></td>
-              </tr>`).join('')}
-            </tbody>
-          </table>
-        </div>`;
-      }).join('');
-    } else {
-      renderTaskTables('sb-frontier', d.tier_frontier);
-    }
-
-    const p5 = d.pillar5 || {};
-    document.getElementById('p5-flagship').textContent = p5.active_flagship || '';
-    const cRows = (p5.causal_highlights || []).map(c => {
-      if (c.lm_a_dnll !== undefined) {
-        return `<tr><td>${esc(c.label)}</td><td class="num">+${c.lm_a_dnll} NLL</td><td class="num">+${c.lm_b_dnll} NLL</td><td class="num"><span class="badge b-pass">${c.ratio}× A&gt;B</span></td></tr>`;
-      }
-      if (c.is_rel_pct) {
-        return `<tr><td>${esc(c.label)}</td><td class="num">-${c.dID_pp}pp</td><td class="num">-${c.dOOD_pp}pp</td><td class="num"><span class="badge b-pass">-${c.gap_pp}% rel</span></td></tr>`;
-      }
-      return `<tr><td>${esc(c.label)}</td><td class="num">${c.dID_pp >= 0 ? '+' : ''}${c.dID_pp}pp</td><td class="num">${c.dOOD_pp >= 0 ? '+' : ''}${c.dOOD_pp}pp</td><td class="num"><span class="badge ${c.pass_15pp ? 'b-pass' : 'b-info'}">+${c.gap_pp}pp</span></td></tr>`;
-    }).join('');
-    const hRows = (p5.halting_highlights || []).map(h => `<tr>
-      <td>${esc(h.label)}</td>
-      <td class="num">${h.rho >= 0 ? '+' : ''}${h.rho.toFixed(3)}</td>
-      <td class="num">${h.mean_steps}</td>
-      <td class="num" style="color:var(--emerald);font-weight:700">+${h.flop_save_pct}%</td>
-      <td class="num">${h.acc_delta_pp >= 0 ? '+' : ''}${h.acc_delta_pp}pp</td>
-    </tr>`).join('');
-    document.getElementById('p5-grid').innerHTML = `
-      <div><h3>Causal Interventions (dOOD &minus; dID)</h3><table><thead><tr><th>Mechanism</th><th class="num">ID / A</th><th class="num">OOD / B</th><th class="num">Gap</th></tr></thead><tbody>${cRows}</tbody></table></div>
-      <div><h3>id_val-Calibrated Adaptive Compute Halting</h3><table><thead><tr><th>Domain</th><th class="num">Spearman &rho;</th><th class="num">Steps</th><th class="num">FLOP Save</th><th class="num">&Delta;Acc</th></tr></thead><tbody>${hRows}</tbody></table></div>
-    `;
-
-    // Figures (auto-discovers fig6_frontier_and_benchmarks.png, fig8_latent_alphazero_rsi.png & fig1..fig7 with zero restart!)
-    const fg = document.getElementById('fig-grid');
+    // Tab 5: Publication Figures Gallery
     const figs = d.figures || [];
     const figSig = figs.map(f => `${f.name}:${f.mtime}`).join('|');
     if (figs.length && figSig !== lastFigSig) {
       lastFigSig = figSig;
-      fg.innerHTML = figs.map(f => `<div class="fig-card">
-        <div style="display:flex;justify-content:space-between;margin-bottom:8px"><b>${esc(f.name)}</b><span class="sub">${f.size_kb} KB</span></div>
-        <img src="/figures/${encodeURIComponent(f.name)}?v=${f.mtime}" onclick="zoomImg(this.src)" />
-      </div>`).join('');
+      safeUpdateDom(() => {
+        document.getElementById('fig-count-pill').textContent = `${figs.length} Figures · 300 DPI`;
+        document.getElementById('fig-grid').innerHTML = figs.map(f => {
+          const meta = FIG_CAPTIONS[f.name] || [f.name.replace(/\.png$/i, '').replace(/_/g, ' '), '300-DPI publication figure'];
+          return `<div class="fig-card">
+            <div style="display:flex;justify-content:space-between;align-items:baseline;gap:8px">
+              <b style="font-size:13.5px">${esc(meta[0])}</b>
+              <span class="muted mono" style="font-size:11px">${f.size_kb} KB</span>
+            </div>
+            <div class="muted" style="font-size:12px;margin-top:2px">${esc(meta[1])}</div>
+            <img src="/figures/${encodeURIComponent(f.name)}?v=${f.mtime}" alt="${esc(meta[0])}" onclick="zoomImg(this.src)" />
+          </div>`;
+        }).join('');
+      });
     }
-    });
   } catch (e) {}
 }
 
-function zoomImg(src) {
-  document.getElementById('lb-img').src = src;
-  document.getElementById('lightbox').style.display = 'flex';
-}
-
-// --- PLAYGROUND ---
-async function loadDemos() {
-  try {
-    const r = await fetch('/api/demos');
-    const d = await r.json();
-    DEMOS = d;
-    if (d.sudoku && d.sudoku.length) {
-      const sel = document.getElementById('sud-sel');
-      if (sel.options.length !== d.sudoku.length) {
-        sel.innerHTML = d.sudoku.map((p, i) => `<option value="${i}">#${p.id} (OOD idx ${p.dataset_idx}, ${p.backtracks} MRV backtracks, ${p.empty_cells} empty)</option>`).join('');
-        renderSudoku();
-      }
-    } else {
-      document.getElementById('sud-meta').innerHTML = `<div class="sub">${esc(d.status_msg)}</div>`;
-    }
-    if (d.maze && d.maze.length) {
-      const sel = document.getElementById('mz-sel');
-      if (sel.options.length !== d.maze.length) {
-        sel.innerHTML = d.maze.map((m, i) => `<option value="${i}">#${m.id} (OOD idx ${m.dataset_idx}, ${m.hops} hops, detour +${m.detour})</option>`).join('');
-        renderMaze();
-      }
-    } else {
-      document.getElementById('mz-meta').innerHTML = `<div class="sub">${esc(d.status_msg)}</div>`;
-    }
-    if (!d.ready) setTimeout(loadDemos, 2500);
-  } catch (e) { setTimeout(loadDemos, 3000); }
-}
-
-function renderSudoku() {
-  if (!DEMOS.sudoku || !DEMOS.sudoku.length) return;
-  const idx = parseInt(document.getElementById('sud-sel').value || '0', 10);
-  const sIdx = parseInt(document.getElementById('sud-slider').value || '0', 10);
-  const T = T_STEPS[sIdx];
-  document.getElementById('sud-t-lbl').textContent = `T = ${T}`;
-  const p = DEMOS.sudoku[idx];
-  const st = p.steps[String(T)];
-  let html = '';
-  for (let i = 0; i < 36; i++) {
-    const r = Math.floor(i / 6), c = i % 6;
-    const isClue = p.clues[i] !== 0;
-    const isOk = st.grid[i] === p.solution[i];
-    const cls = ['sud-cell', isClue ? 'clue' : (isOk ? 'ok' : 'bad'), (c === 2 ? 'b-right' : ''), (r === 1 || r === 3 ? 'b-bot' : '')].join(' ');
-    html += `<div class="${cls}" title="Cell (${r+1},${c+1}) | Truth=${p.solution[i]}">${st.grid[i]}</div>`;
-  }
-  document.getElementById('sud-grid').innerHTML = html;
-  document.getElementById('sud-meta').innerHTML = `
-    <div style="margin-bottom:10px"><span class="badge ${st.solved ? 'b-pass' : 'b-fail'}">${st.solved ? '&#10004; SOLVED EXACT (0 CoT!)' : 'THINKING IN LATENT SPACE...'}</span></div>
-    <div class="sub" style="line-height:1.9">
-      <div><b>MRV Backtracks:</b> ${p.backtracks} (OOD Hard)</div>
-      <div><b>Empty Cells:</b> ${p.empty_cells} / 36</div>
-      <div><b>Cells Exact:</b> <span style="color:${st.solved ? 'var(--emerald)' : 'var(--amber)'};font-weight:700">${st.cells_correct} / 36</span></div>
-      <div><b>Row/Col/Box Conflicts:</b> <span style="color:${st.conflicts === 0 ? 'var(--emerald)' : 'var(--rose)'};font-weight:700">${st.conflicts}</span></div>
-      <div><b>Recurrent Depth:</b> T = ${T} (K = ${p.K})</div>
-    </div>`;
-}
-
-function playSudoku() {
-  if (sudTimer) { clearInterval(sudTimer); sudTimer = null; return; }
-  const sl = document.getElementById('sud-slider');
-  sl.value = 0; renderSudoku();
-  sudTimer = setInterval(() => {
-    let v = parseInt(sl.value, 10) + 1;
-    if (v >= T_STEPS.length) { clearInterval(sudTimer); sudTimer = null; return; }
-    sl.value = v; renderSudoku();
-  }, 650);
-}
-
-function renderMaze() {
-  if (!DEMOS.maze || !DEMOS.maze.length) return;
-  const idx = parseInt(document.getElementById('mz-sel').value || '0', 10);
-  const sIdx = parseInt(document.getElementById('mz-slider').value || '0', 10);
-  const T = T_STEPS[sIdx];
-  document.getElementById('mz-t-lbl').textContent = `T = ${T}`;
-  const m = DEMOS.maze[idx];
-  const st = m.steps[String(T)];
-  let html = '';
-  for (let i = 0; i < 121; i++) {
-    const g = m.grid[i];
-    let cls = 'mz-cell ', txt = '';
-    if (g === 1) cls += 'mz-wall';
-    else if (g === 3) { cls += 'mz-start'; txt = 'S'; }
-    else if (g === 4) { cls += 'mz-goal'; txt = 'G'; }
-    else {
-      const tp = m.true_path[i] === 1, pp = st.pred_path[i] === 1;
-      if (tp && pp) cls += 'mz-tp';
-      else if (!tp && pp) cls += 'mz-fp';
-      else if (tp && !pp) cls += 'mz-fn';
-      else cls += 'mz-open';
-    }
-    html += `<div class="${cls}">${txt}</div>`;
-  }
-  document.getElementById('mz-grid').innerHTML = html;
-  document.getElementById('mz-meta').innerHTML = `
-    <div style="margin-bottom:10px"><span class="badge ${st.solved ? 'b-pass' : 'b-fail'}">${st.solved ? '&#10004; WHOLE-MAZE EXACT (0 CoT!)' : 'RELAXING SHORTEST PATH...'}</span></div>
-    <div class="sub" style="line-height:1.9">
-      <div><b>Shortest Path Hops:</b> ${m.hops} (Train &le; 10)</div>
-      <div><b>Cycle Detour:</b> +${m.detour} hops</div>
-      <div><b>Open Cells Exact:</b> <span style="color:${st.solved ? 'var(--emerald)' : 'var(--amber)'};font-weight:700">${st.cells_correct} / ${st.n_supervised}</span></div>
-      <div><b>Recurrent Depth:</b> T = ${T} (K = ${m.K})</div>
-    </div>`;
-}
-
-function playMaze() {
-  if (mzTimer) { clearInterval(mzTimer); mzTimer = null; return; }
-  const sl = document.getElementById('mz-slider');
-  sl.value = 0; renderMaze();
-  mzTimer = setInterval(() => {
-    let v = parseInt(sl.value, 10) + 1;
-    if (v >= T_STEPS.length) { clearInterval(mzTimer); mzTimer = null; return; }
-    sl.value = v; renderMaze();
-  }, 650);
-}
-
-function presetCarry(mode) {
-  const presets = {
-    '4':  ['9876', '5432'],
-    '8':  ['99999999', '00000001'],
-    '32': ['99999999999999999999999999999999', '12345678901234567890123456789012'],
-    '64': ['9876543210987654321098765432109876543210987654321098765432109876', '1234567890123456789012345678901234567890123456789012345678901234']
-  };
-  document.getElementById('carry-a').value = presets[mode][0];
-  document.getElementById('carry-b').value = presets[mode][1];
-  solveCarry();
-}
-
-async function solveCarry() {
-  const box = document.getElementById('carry-out');
-  box.innerHTML = '<span class="sub">Running HyperDelta-RT v2.2 on CPU (0 CoT tokens)...</span>';
-  try {
-    const r = await fetch('/api/solve_carry', {
-      method: 'POST', headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({
-        a: document.getElementById('carry-a').value,
-        b: document.getElementById('carry-b').value,
-        num_steps: parseInt(document.getElementById('carry-t').value, 10)
-      })
-    });
-    const d = await r.json();
-    if (!r.ok) { box.innerHTML = `<span style="color:var(--rose)">Error: ${esc(d.error)}</span>`; return; }
-    let predHtml = '';
-    for (let i = 0; i < d.predicted.length; i++) {
-      predHtml += `<span class="${d.digit_matches[i] ? 'd-ok' : 'd-bad'}">${esc(d.predicted[i])}</span>`;
-    }
-    box.innerHTML = `
-      <div style="display:flex;flex-wrap:wrap;gap:8px;margin-bottom:10px">
-        <span class="badge ${d.exact_match ? 'b-pass' : 'b-fail'}">${d.exact_match ? '&#10004; EXACT MATCH (0 CoT!)' : 'PARTIAL (' + d.digits_correct + '/' + d.total_output_digits + ')'}</span>
-        <span class="badge b-vio">${d.k_digits} digits (${d.length_ratio_vs_train}× train!)</span>
-        <span class="badge b-info">Carry Chain: ${d.max_carry_chain}</span>
-        <span class="badge b-info">${d.latency_ms} ms CPU</span>
-      </div>
-      <div><span class="sub">  A: </span>&nbsp;${esc(d.a)}</div>
-      <div><span class="sub">+ B: </span>&nbsp;${esc(d.b)}</div>
-      <div style="border-top:1px solid #2b3c5e;margin:4px 0"></div>
-      <div><span class="sub">Out: </span>${predHtml}</div>
-      <div><span class="sub"> GT: </span>${esc(d.ground_truth)}</div>`;
-  } catch (e) { box.innerHTML = `<span style="color:var(--rose)">${esc(e)}</span>`; }
-}
-
-function presetLM(txt) {
-  document.getElementById('lm-prompt').value = txt;
-}
-
-async function genLM() {
-  const btn = document.getElementById('lm-btn');
-  const out = document.getElementById('lm-out');
-  btn.disabled = true; btn.textContent = 'Generating on CPU...';
-  out.textContent = 'Running autoregressive latent inference on CPU...';
-  try {
-    const r = await fetch('/api/generate_lm', {
-      method: 'POST', headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({
-        prompt: document.getElementById('lm-prompt').value,
-        max_new_tokens: parseInt(document.getElementById('lm-n').value, 10),
-        num_steps: parseInt(document.getElementById('lm-t').value, 10),
-        num_worlds: parseInt(document.getElementById('lm-k').value, 10),
-        temperature: parseFloat(document.getElementById('lm-temp').value)
-      })
-    });
-    const d = await r.json();
-    if (!r.ok) { out.innerHTML = `<span style="color:var(--rose)">Error: ${esc(d.error)}</span>`; }
-    else {
-      out.innerHTML = `<div style="margin-bottom:8px"><span class="badge b-pass">${d.tokens_generated} toks</span> <span class="badge b-info">K=${d.num_worlds}, T=${d.num_steps}</span> <span class="badge b-vio">${d.tok_per_sec} tok/s (${d.latency_ms} ms CPU)</span></div>` +
-        `<span style="color:var(--cyan);font-weight:700">${esc(d.prompt)}</span><span style="color:var(--text)">${esc(d.continuation)}</span>`;
-    }
-  } catch (e) { out.textContent = String(e); }
-  finally { btn.disabled = false; btn.textContent = 'Generate Story (CPU)'; }
-}
-
+/* =================================================================== */
+/* TAB 4: BRAIN EVOLUTION INTERACTIVE VIEWER                           */
+/* =================================================================== */
 function setEvoMode(mode) {
   evoMode = mode;
   lsSet('lrt_evo_mode', mode);
@@ -6655,114 +8892,72 @@ function setEvoMode(mode) {
   document.getElementById('evo-mode-cmp').classList.toggle('active', mode === 'compare');
   document.getElementById('evo-cat-wrap').style.display = mode === 'compare' ? 'inline-flex' : 'none';
   document.getElementById('evo-pills').style.display = mode === 'interval' ? 'flex' : 'none';
-  safeUpdateDom(() => renderEvolution());
+  renderEvolution();
 }
-
 function selectEvoSnap(id) {
   evoSelectedId = id;
   evoAutoLatest = false;
   lsSet('lrt_evo_snap', id);
   lsSet('lrt_evo_auto', '0');
-  safeUpdateDom(() => renderEvolution());
+  renderEvolution();
 }
-
+function renderSamplePair(sm, isCode) {
+  const cls = isCode ? 'evo-box code' : 'evo-box';
+  return `<div class="evo-cols">
+    <div class="${cls}"><div class="muted mono" style="font-size:10.5px;margin-bottom:3px">Fast (T=1)</div><span class="evo-prompt">${esc(sm.prompt)}</span><span>${esc(sm.gen_t1 || '')}</span></div>
+    <div class="${cls}" style="border-color:rgba(52,211,153,.32)"><div class="mono" style="font-size:10.5px;margin-bottom:3px;color:var(--emerald)">Deep Thinking (T=8)</div><span class="evo-prompt">${esc(sm.prompt)}</span><span>${esc(sm.gen_t8 || '')}</span></div>
+  </div>`;
+}
 function renderEvolution() {
   const d = EVO_DATA;
   const badge = document.getElementById('evo-badge');
-  const pillsEl = document.getElementById('evo-pills');
   const bodyEl = document.getElementById('evo-body');
-  if (!d || !d.has_samples || !(d.snapshots || []).length) {
+  const pillsEl = document.getElementById('evo-pills');
+  if (!d || !d.has_samples) {
+    if (badge) badge.textContent = 'No snapshots yet';
+    if (bodyEl) bodyEl.innerHTML = '<div class="empty-state">No Brain Evolution snapshots available.</div>';
     return;
   }
-
-  const mFilter = document.getElementById('evo-model-sel').value || 'all';
-  lsSet('lrt_evo_model', mFilter);
-  const cVal = document.getElementById('evo-cat-sel').value || '';
-  if (cVal) lsSet('lrt_evo_cat', cVal);
-  const snaps = (d.snapshots || []).filter(s => mFilter === 'all' || s.model_key === mFilter);
-  if (!snaps.length) {
-    pillsEl.innerHTML = '';
-    bodyEl.innerHTML = '<div class="sub">No snapshots for selected model filter yet.</div>';
-    return;
-  }
-
-  const firstLbl = snaps[0].interval_label;
-  const lastLbl = snaps[snaps.length - 1].interval_label;
-  badge.textContent = snaps.length > 1
-    ? `LIVE · ${snaps.length} INTERVALS (${firstLbl} → ${lastLbl})`
-    : `LIVE · ${lastLbl}`;
-  badge.className = 'badge b-pass';
-
-  if (evoAutoLatest || !snaps.some(s => s.id === evoSelectedId)) {
-    evoSelectedId = snaps[snaps.length - 1].id;
-  }
-
-  // Render clickable timeline pills
-  pillsEl.innerHTML = snaps.map(s => {
-    const active = s.id === evoSelectedId ? 'active' : '';
-    const pplTag = s.val_ppl != null ? ` · PPL ${s.val_ppl.toFixed(1)}` : '';
-    return `<button class="evo-pill ${active}" onclick="selectEvoSnap('${esc(s.id)}')">${esc(s.model_label)}: ${esc(s.interval_label)}${pplTag}</button>`;
-  }).join('');
-
-  const renderSamplePair = (sample, isCode) => {
-    const cls = isCode ? 'evo-box code' : 'evo-box';
-    const t1Html = `<div class="${cls}">
-      <div style="margin-bottom:5px"><span class="badge b-info">T=1 &middot; Fast Reflex</span></div>
-      <span class="evo-prompt">${esc(sample.prompt)}</span><span class="evo-gen">${esc(sample.t1_completion)}</span>
-    </div>`;
-    if (sample.t8_completion !== null && sample.t8_completion !== undefined) {
-      const t8Html = `<div class="${cls}" style="border-color:rgba(52,211,153,.35)">
-        <div style="margin-bottom:5px"><span class="badge b-pass">T=8 &middot; Silent Deep Thinking</span></div>
-        <span class="evo-prompt">${esc(sample.prompt)}</span><span class="evo-gen">${esc(sample.t8_completion)}</span>
-      </div>`;
-      return `<div class="evo-cols">${t1Html}${t8Html}</div>`;
-    }
-    return `<div class="evo-cols">${t1Html}</div>`;
-  };
+  const mSel = document.getElementById('evo-model-sel');
+  const mVal = mSel ? mSel.value : 'all';
+  if (mVal) lsSet('lrt_evo_model', mVal);
+  const snaps = (d.snapshots || []).filter(s => mVal === 'all' || s.model_key === mVal);
+  badge.textContent = `${snaps.length} Snapshots · 52M → 1.0B`;
+  badge.className = 'pill pill-ok';
 
   if (evoMode === 'interval') {
-    const snap = snaps.find(s => s.id === evoSelectedId) || snaps[snaps.length - 1];
-    const metaStrip = `<div class="live-stat-strip" style="margin-bottom:10px">
-      <span class="badge b-pass">${esc(snap.model_label)}</span>
-      <span class="badge b-vio">${esc(snap.interval_label)} (Step ${snap.step.toLocaleString()})</span>
-      ${snap.val_loss != null ? `<span class="badge b-info">Val Loss: ${snap.val_loss.toFixed(4)}</span>` : ''}
-      ${snap.val_ppl != null ? `<span class="badge b-pass">Val PPL: ${snap.val_ppl.toFixed(2)}</span>` : ''}
-      ${snap.timestamp_utc ? `<span class="sub">${esc(snap.timestamp_utc)}</span>` : ''}
-    </div>`;
-    const cards = (snap.samples || []).map(sm => {
-      const isCode = sm.category.toLowerCase().includes('code') || sm.category.toLowerCase().includes('python');
+    if (evoAutoLatest || !snaps.some(s => s.id === evoSelectedId)) {
+      evoSelectedId = snaps.length ? snaps[snaps.length - 1].id : null;
+    }
+    pillsEl.innerHTML = snaps.map(s => `<button class="evo-pill ${s.id === evoSelectedId ? 'active' : ''}" onclick="selectEvoSnap('${esc(s.id)}')">${esc(s.interval_label)}${mVal === 'all' ? ' · ' + esc(s.model_label.replace('HyperDelta-', 'HD-').replace('GPT-2-', 'G2-')) : ''}</button>`).join('');
+    const cur = snaps.find(s => s.id === evoSelectedId) || snaps[snaps.length - 1];
+    if (!cur) { bodyEl.innerHTML = ''; return; }
+    bodyEl.innerHTML = `<div class="evo-grid">${(cur.samples || []).map(sm => {
+      const isCode = (sm.category || '').toLowerCase().includes('code');
       return `<div class="evo-card">
-        <div style="display:flex;justify-content:space-between;align-items:center;gap:6px">
-          <b style="font-size:13px;color:var(--text)">${esc(sm.category)}</b>
-          <span class="sub" style="font-size:11px">${esc(snap.interval_label)}</span>
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
+          <b style="font-size:12.5px">${esc(sm.category)}</b>
+          <span class="muted mono" style="font-size:11px">${esc(cur.model_label)} · ${esc(cur.interval_label)}</span>
         </div>
         ${renderSamplePair(sm, isCode)}
       </div>`;
-    }).join('');
-    bodyEl.innerHTML = metaStrip + `<div class="evo-grid">${cards}</div>`;
+    }).join('')}</div>`;
   } else {
-    // Compare single concept vertically across all training intervals!
-    const cat = document.getElementById('evo-cat-sel').value || (d.categories || [])[0] || '';
-    const isCode = cat.toLowerCase().includes('code') || cat.toLowerCase().includes('python');
-    const timelineCards = snaps.map(snap => {
+    const cSel = document.getElementById('evo-cat-sel');
+    const cat = cSel ? cSel.value : '';
+    if (cat) lsSet('lrt_evo_cat', cat);
+    const isCode = cat.toLowerCase().includes('code');
+    bodyEl.innerHTML = `<div class="evo-grid">${snaps.map(snap => {
       const sm = (snap.samples || []).find(x => x.category === cat);
       if (!sm) return '';
-      return `<div class="evo-card" style="margin-bottom:10px">
-        <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px">
-          <div>
-            <span class="badge b-vio">${esc(snap.interval_label)}</span>
-            <span class="badge b-info" style="margin-left:4px">${esc(snap.model_label)}</span>
-            <span class="sub" style="margin-left:6px">Step ${snap.step.toLocaleString()}</span>
-          </div>
-          <div>
-            ${snap.val_loss != null ? `<span class="badge b-info">Val Loss ${snap.val_loss.toFixed(4)}</span>` : ''}
-            ${snap.val_ppl != null ? `<span class="badge b-pass" style="margin-left:4px">Val PPL ${snap.val_ppl.toFixed(2)}</span>` : ''}
-          </div>
+      return `<div class="evo-card">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
+          <b style="font-size:12.5px">${esc(snap.interval_label)} &middot; ${esc(snap.model_label)}</b>
+          <span class="muted mono" style="font-size:11px">${snap.val_ppl != null ? 'Val PPL ' + snap.val_ppl.toFixed(2) : ''}</span>
         </div>
         ${renderSamplePair(sm, isCode)}
       </div>`;
-    }).join('');
-    bodyEl.innerHTML = timelineCards || '<div class="sub">No samples for this concept yet.</div>';
+    }).join('')}</div>`;
   }
 }
 
@@ -6770,45 +8965,54 @@ async function pollEvolution() {
   try {
     const r = await fetch('/api/evolution');
     const d = await r.json();
-    document.getElementById('evo-ts').textContent = 'Updated: ' + (d.updated_utc || '');
     const sig = JSON.stringify([d.has_samples, (d.snapshots || []).map(s => [s.id, s.tokens_seen, s.samples.length])]);
     if (sig !== lastEvoSig) {
       lastEvoSig = sig;
-      const isFirstEvo = (EVO_DATA === null);
+      const isFirst = (EVO_DATA === null);
       EVO_DATA = d;
       safeUpdateDom(() => {
         const mSel = document.getElementById('evo-model-sel');
-        const prevM = isFirstEvo ? lsGet('lrt_evo_model', 'all') : mSel.value;
+        const prevM = isFirst ? lsGet('lrt_evo_model', 'all') : mSel.value;
         const mOpts = [{ key: 'all', label: 'All Models' }].concat(d.models || []);
         mSel.innerHTML = mOpts.map(m => `<option value="${esc(m.key)}">${esc(m.label)}</option>`).join('');
         if (mOpts.some(m => m.key === prevM)) mSel.value = prevM;
 
         const cSel = document.getElementById('evo-cat-sel');
-        const prevC = isFirstEvo ? lsGet('lrt_evo_cat', '') : cSel.value;
+        const prevC = isFirst ? lsGet('lrt_evo_cat', '') : cSel.value;
         const cats = d.categories || [];
         cSel.innerHTML = cats.map(c => `<option value="${esc(c)}">${esc(c)}</option>`).join('');
         if (cats.includes(prevC)) cSel.value = prevC;
-
         renderEvolution();
       });
     }
   } catch (e) {}
 }
 
-// Restore persisted UI state from localStorage BEFORE first poll!
+/* Restore Persisted UI State Before First Poll */
 (function restoreUiState() {
-  const savedTab = lsGet('lrt_active_tab', 'fleet');
-  if (savedTab && document.getElementById('tab-' + savedTab)) {
-    showTab(savedTab, document.getElementById('btn-tab-' + savedTab));
+  const savedTab = lsGet('lrt_active_tab', 'live');
+  showTab(VALID_TABS.includes(savedTab) ? savedTab : 'live');
+  selectedBabyLMRun = lsGet('lrt_babylm_selected_run', '');
+  const savedBlmMode = lsGet('lrt_babylm_chart_mode', 'main');
+  if (savedBlmMode === 'main' || savedBlmMode === 'depth') {
+    babyLMChartMode = savedBlmMode;
+    document.getElementById('blm-mode-main').classList.toggle('active', babyLMChartMode === 'main');
+    document.getElementById('blm-mode-depth').classList.toggle('active', babyLMChartMode === 'depth');
   }
-  const savedRsiC2 = lsGet('lrt_rsi_c2_mode', 'compare');
-  if (savedRsiC2 === 'compare' || savedRsiC2 === 'loss') {
-    rsiChart2Mode = savedRsiC2;
-    const cb = document.getElementById('rsi-c2-cmp-btn');
-    const lb = document.getElementById('rsi-c2-loss-btn');
-    if (cb) cb.classList.toggle('active', rsiChart2Mode === 'compare');
-    if (lb) lb.classList.toggle('active', rsiChart2Mode === 'loss');
-  }
+  const savedOvRange = lsGet('lrt_overlay_range', 'zoom');
+  if (savedOvRange === 'zoom' || savedOvRange === 'full') overlayRange = savedOvRange;
+  const savedOvMetric = lsGet('lrt_overlay_metric', 'word_ppl');
+  if (savedOvMetric === 'word_ppl' || savedOvMetric === 'tok_ppl' || savedOvMetric === 'train_loss') overlayMetric = savedOvMetric;
+  const savedOvFilter = lsGet('lrt_overlay_filter', 'key');
+  if (savedOvFilter === 'key' || savedOvFilter === 'all') overlayFilter = savedOvFilter;
+  try {
+    const rawHid = JSON.parse(lsGet('lrt_overlay_hidden', '[]'));
+    if (Array.isArray(rawHid)) {
+      overlayHidden = {};
+      rawHid.forEach(id => { if (typeof id === 'string' && id) overlayHidden[id] = true; });
+    }
+  } catch (e) {}
+  syncOverlayButtons();
   const savedEvoMode = lsGet('lrt_evo_mode', 'interval');
   if (savedEvoMode === 'compare') {
     evoMode = 'compare';
@@ -6818,26 +9022,24 @@ async function pollEvolution() {
     document.getElementById('evo-pills').style.display = 'none';
   }
   const savedSnap = lsGet('lrt_evo_snap', '');
-  const savedAuto = lsGet('lrt_evo_auto', '1');
-  if (savedSnap && savedAuto === '0') {
+  if (savedSnap && lsGet('lrt_evo_auto', '1') === '0') {
     evoSelectedId = savedSnap;
     evoAutoLatest = false;
   }
   const det = document.getElementById('raw-logs-details');
-  if (det && lsGet('lrt_logs_open', '0') === '1') {
-    det.open = true;
-  }
+  if (det && lsGet('lrt_logs_open', '0') === '1') det.open = true;
 })();
 
 pollFleet();
+pollBabyLM();
 pollCurves();
-pollEvolution();
 pollScoreboard();
-loadDemos();
+pollEvolution();
 setInterval(pollFleet, 5000);
-setInterval(pollCurves, 5000);
-setInterval(pollEvolution, 5000);
-setInterval(pollScoreboard, 5000);
+setInterval(pollBabyLM, 5000);
+setInterval(pollCurves, 10000);
+setInterval(pollScoreboard, 10000);
+setInterval(pollEvolution, 15000);
 </script>
 </body>
 </html>
@@ -6854,6 +9056,7 @@ def make_handler(
     scanner: ScoreboardScanner,
     curve_scanner: CurveScanner,
     evolution_scanner: EvolutionScanner,
+    babylm_scanner: BabyLMScanner,
     playground: PlaygroundEngine,
 ):
     class DashboardHandler(BaseHTTPRequestHandler):
@@ -6888,6 +9091,7 @@ def make_handler(
                 return
 
             if path == "/api/status" or path == "/api/state":
+                _, colab_wave1_nodes = scan_colab_live_statuses()
                 self._send_json(
                     {
                         "ok": True,
@@ -6896,6 +9100,7 @@ def make_handler(
                         "local_gpu": local_poller.get(),
                         "remote_gpu": remote_poller.get(),
                         "fleet": poller.get(),
+                        "colab_wave1_nodes": colab_wave1_nodes,
                         "playground": {
                             "ready": playground.ready,
                             "status_msg": playground.status_msg,
@@ -6914,6 +9119,12 @@ def make_handler(
 
             if path == "/api/evolution":
                 self._send_json(evolution_scanner.get())
+                return
+
+            if path == "/api/babylm":
+                qs = urllib.parse.parse_qs(parsed.query)
+                req_run = (qs.get("run") or [""])[0].strip() or None
+                self._send_json(babylm_scanner.get(run_id=req_run))
                 return
 
             if path == "/api/demos":
@@ -6983,12 +9194,13 @@ def make_handler(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Live CPU-only LRT Mission Control & Playground Dashboard")
+    parser = argparse.ArgumentParser(description="Live CPU-only HyperDelta-RT Mission Control Dashboard")
     parser.add_argument("--host", type=str, default=os.environ.get("LRT_BIND_HOST", "0.0.0.0"))
     parser.add_argument("--port", type=int, default=int(os.environ.get("LRT_DASHBOARD_PORT", "8765")))
     parser.add_argument("--remote-ssh-host", type=str, default=os.environ.get("LRT_REMOTE_SSH_HOST", ""))
     parser.add_argument("--remote-workdir", type=str, default=os.environ.get("LRT_REMOTE_SSH_WORKDIR", "~/lrt"))
     parser.add_argument("--remote-label", type=str, default=os.environ.get("LRT_REMOTE_SSH_LABEL", ""))
+    parser.add_argument("--enable-playground", action="store_true", help="Optionally load CPU v2.2 Playground models (~1.5 GB RAM)")
     args = parser.parse_args()
 
     # Keep PyTorch CPU threads sensible so dashboard never starves the system
@@ -7005,14 +9217,18 @@ def main() -> None:
     scanner = ScoreboardScanner(ttl_s=5.0, colab_poller=poller, remote_poller=remote_poller)
     curve_scanner = CurveScanner(poller, remote_poller=remote_poller, ttl_s=4.0)
     evolution_scanner = EvolutionScanner(poller, ttl_s=4.0)
+    babylm_scanner = BabyLMScanner(remote_poller=remote_poller, ttl_s=4.0)
     playground = PlaygroundEngine()
+    if not args.enable_playground:
+        playground.status_msg = "Disabled (pass --enable-playground to load)"
 
     poller.start()
     local_poller.start()
     remote_poller.start()
-    playground.start()
+    if args.enable_playground:
+        playground.start()
 
-    handler_cls = make_handler(poller, local_poller, remote_poller, scanner, curve_scanner, evolution_scanner, playground)
+    handler_cls = make_handler(poller, local_poller, remote_poller, scanner, curve_scanner, evolution_scanner, babylm_scanner, playground)
     server = ThreadingHTTPServer((args.host, args.port), handler_cls)
     print(f"[LiveDashboard] Listening strictly CPU-only (CUDA_VISIBLE_DEVICES='') at http://{args.host}:{args.port}", flush=True)
     try:

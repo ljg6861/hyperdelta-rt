@@ -24,8 +24,17 @@ results/**/checkpoints/
 results/checkpoints/
 results/reasoning_benchmarks/latent_alphazero_rsi/round*_verified_selfplay.json
 
+# BabyLM v2 Large Prediction Blobs, Archives & Per-Run Sync Dumps
+results/**/all_full_preds*.json
+results/babylm_2026_v2/runpod_archive/
+results/babylm_2026_v2/submissions/**/*.tar.gz
+results/babylm_2026_v2/runs/
+results/babylm_2026_v2/w*/
+
 # Cached Datasets & Large NumPy / Archive Artifacts
 data/
+!experiments/babylm_v2/data/
+!experiments/babylm_v2/data/*.py
 *.npz
 *.npy
 *.parquet
