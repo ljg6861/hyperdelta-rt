@@ -233,7 +233,10 @@ In keeping with our zero-goalpost-moving audit protocol (`docs/EVAL_PROTOCOL.md`
 
 ## Repository Structure
 
+For full onboarding, architecture inheritance dependencies, kernel lineage, and a file-by-file CLI index, see [`AGENTS.md`](AGENTS.md) and [`docs/CODEBASE_GUIDE.md`](docs/CODEBASE_GUIDE.md).
+
 ```text
+├── AGENTS.md                         # Onboarding contract, model/kernel lineage & verification commands
 ├── src/
 │   ├── models/hyper_delta_v23.py     # Flagship HyperDelta-RT v2.3 architecture (3M--125M, Sudoku-Extreme)
 │   ├── models/hyper_delta_v24.py     # HyperDelta-RT v2.4 (wider dh=96/128 fast-weight state, calibration)
@@ -246,7 +249,7 @@ In keeping with our zero-goalpost-moving audit protocol (`docs/EVAL_PROTOCOL.md`
 ├── results/babylm_2026_v2/           # BABYLM_2026_V2_FINAL_REPORT.md + audited w3_A full_eval_summary.json & compliance_final.json
 ├── scripts/                          # Reproducible training, eval, Triton bench & release audit CLIs
 ├── analysis/                         # Theory proofs (verify_wy_bwd_math.py) & 300-DPI figures (fig1..fig8)
-├── docs/                             # BREAKTHROUGH_REPORT.md, THEORY_AND_DESIGN.md, EVAL_PROTOCOL.md
+├── docs/                             # CODEBASE_GUIDE.md, BREAKTHROUGH_REPORT.md, THEORY_AND_DESIGN.md, EVAL_PROTOCOL.md
 ├── paper/                            # arXiv LaTeX manuscript (hyperdelta_rt.tex, references.bib, lint_latex.py)
 ├── huggingface/                      # Ready-to-upload Model Cards (HyperDelta-59M-BabyLM-v25-w3A, HyperDelta-125M, HyperDelta-7.2M-Sudoku)
 └── tests/                            # Independent anti-leakage, FLOP parity & 5-pillar audit suite

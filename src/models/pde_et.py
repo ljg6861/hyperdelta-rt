@@ -620,7 +620,7 @@ class PDEET(BaseModel):
 
         d_r_val = _get(d_r, "d_r", None)
         self.d_r = int(d_r_val) if d_r_val is not None else _resolve_default_d_r(d)
-        # Kept for informational parity with run_track_b.py metadata
+        # Kept for informational metadata parity
         self.d_ff_r = self.d_r
 
         d_ff_p_val = _get(d_ff_p, "d_ff_p", None)

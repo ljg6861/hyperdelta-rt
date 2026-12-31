@@ -24,10 +24,12 @@ from __future__ import annotations
 import ast
 import os
 import re
+import shutil
+import subprocess
 import sys
 import tomllib
 from pathlib import Path
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
@@ -35,9 +37,12 @@ if str(PROJECT_ROOT) not in sys.path:
 
 REQUIRED_FILES: Tuple[str, ...] = (
     "README.md",
+    "AGENTS.md",
+    "docs/CODEBASE_GUIDE.md",
     "pyproject.toml",
     "LICENSE",
     ".gitignore",
+    "huggingface/HyperDelta-59M-BabyLM-v25-w3A/README.md",
     "huggingface/HyperDelta-125M/README.md",
     "huggingface/HyperDelta-7.2M-Sudoku/README.md",
     "analysis/figures/fig6_frontier_and_benchmarks.png",
@@ -65,6 +70,7 @@ SECRET_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
     ("GitHub PAT", re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{25,}\b|\bgithub_pat_[A-Za-z0-9_]{20,}\b")),
     ("Google API key", re.compile(r"\bAIza[0-9A-Za-z_-]{30,}\b")),
     ("AWS Access Key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
+    ("RunPod API key", re.compile(r"\brpa_[A-Za-z0-9]{20,}\b")),
     ("Private key PEM", re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----")),
     ("Colab OAuth refresh token", re.compile(r"\b1//[0-9A-Za-z_-]{30,}\b")),
 )
@@ -149,7 +155,11 @@ def check_pyproject() -> None:
 
 
 def check_hf_cards() -> None:
-    for rel in ("huggingface/HyperDelta-125M/README.md", "huggingface/HyperDelta-7.2M-Sudoku/README.md"):
+    for rel in (
+        "huggingface/HyperDelta-59M-BabyLM-v25-w3A/README.md",
+        "huggingface/HyperDelta-125M/README.md",
+        "huggingface/HyperDelta-7.2M-Sudoku/README.md",
+    ):
         text = (PROJECT_ROOT / rel).read_text(encoding="utf-8")
         fm = _parse_minimal_yaml_frontmatter(text, rel)
         for req_k in ("license", "library_name", "datasets", "tags"):
@@ -170,10 +180,42 @@ def check_gitignore() -> None:
     print(f"  [PASS] .gitignore verified ({len(REQUIRED_GITIGNORE_PATTERNS)} critical artifact/secret exclusions)")
 
 
+def _get_git_tracked_files() -> Optional[Set[str]]:
+    """Return POSIX relative paths of git-tracked files if inside a git repo, else None."""
+    if not (PROJECT_ROOT / ".git").exists():
+        return None
+    candidates: List[str] = []
+    found = shutil.which("git")
+    if found:
+        candidates.append(found)
+    if os.name == "nt":
+        for drive in ("C", "D", "E"):
+            p = Path(f"{drive}:/Program Files/Git/cmd/git.exe")
+            if p.exists():
+                candidates.append(str(p))
+    for git_bin in candidates:
+        try:
+            out = subprocess.check_output(
+                [git_bin, "-C", str(PROJECT_ROOT), "ls-files"],
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=10,
+            )
+            return {ln.strip().replace("\\", "/") for ln in out.splitlines() if ln.strip()}
+        except Exception:
+            continue
+    return None
+
+
 def check_secrets_and_personal_paths() -> None:
-    # Strict scan across ALL tracked source, script, doc, paper, test, analysis, HF card & result text files
+    # Strict scan across ALL release, source, script, doc, paper, test, analysis, HF card,
+    # experiments/babylm_v2 & result text files. Hard-fails on tracked files (or all files when
+    # outside git) and warns on untracked local WIP artifacts so sibling scratch runs do not
+    # produce false-positive release failures while still surfacing leaks before `git add`.
+    tracked = _get_git_tracked_files()
     all_text_files: List[Path] = [
         PROJECT_ROOT / "README.md",
+        PROJECT_ROOT / "AGENTS.md",
         PROJECT_ROOT / "pyproject.toml",
         PROJECT_ROOT / "LICENSE",
         PROJECT_ROOT / ".gitignore",
@@ -186,7 +228,8 @@ def check_secrets_and_personal_paths() -> None:
         ("paper", ("*.tex", "*.bib", "*.md", "*.py")),
         ("tests", ("*.py",)),
         ("analysis", ("*.py", "*.md")),
-        ("results", ("*.json", "*.jsonl")),
+        ("experiments/babylm_v2", ("*.py", "*.md", "*.sh")),
+        ("results", ("*.json", "*.jsonl", "*.md")),
     ):
         base = PROJECT_ROOT / sub
         if not base.exists():
@@ -200,23 +243,38 @@ def check_secrets_and_personal_paths() -> None:
     secret_hits: List[str] = []
     path_hits: List[str] = []
     lan_ip_hits: List[str] = []
+    untracked_warnings: List[str] = []
 
     this_file = Path(__file__).resolve()
+    required_set = set(REQUIRED_FILES)
 
     for p in all_text_files:
         if not p.is_file() or p.stat().st_size > 5_000_000:
             continue
         rel = p.relative_to(PROJECT_ROOT).as_posix()
+        is_release_file = (tracked is None) or (rel in tracked) or (rel in required_set)
         txt = p.read_text(encoding="utf-8", errors="ignore")
         for label, rx in SECRET_PATTERNS:
             for m in rx.finditer(txt):
-                secret_hits.append(f"{rel}: matched {label} ('{m.group(0)[:12]}...')")
+                msg = f"{rel}: matched {label} ('{m.group(0)[:12]}...')"
+                if is_release_file:
+                    secret_hits.append(msg)
+                else:
+                    untracked_warnings.append(f"[untracked secret] {msg}")
         if p.resolve() == this_file:
             continue
         for m in PERSONAL_PATH_RE.finditer(txt):
-            path_hits.append(f"{rel}: '{m.group(0)[:60]}'")
+            msg = f"{rel}: '{m.group(0)[:60]}'"
+            if is_release_file:
+                path_hits.append(msg)
+            else:
+                untracked_warnings.append(f"[untracked path] {msg}")
         for m in LAN_IP_RE.finditer(txt):
-            lan_ip_hits.append(f"{rel}: '{m.group(0)}'")
+            msg = f"{rel}: '{m.group(0)}'"
+            if is_release_file:
+                lan_ip_hits.append(msg)
+            else:
+                untracked_warnings.append(f"[untracked LAN IP] {msg}")
 
     if secret_hits:
         raise AssertionError("SECRET LEAKS DETECTED:\n  " + "\n  ".join(secret_hits[:20]))
@@ -225,22 +283,35 @@ def check_secrets_and_personal_paths() -> None:
     if lan_ip_hits:
         raise AssertionError("HARDCODED PRIVATE LAN IPs DETECTED:\n  " + "\n  ".join(lan_ip_hits[:20]))
     print(f"  [PASS] Zero API keys / tokens / secrets across all {len(all_text_files)} scanned repo files")
-    print(f"  [PASS] Zero hardcoded personal paths or private LAN IPs across all {len(all_text_files)} scanned repo files")
+    print(f"  [PASS] Zero hardcoded personal paths or private LAN IPs across all tracked/release files")
+    if untracked_warnings:
+        print(f"  [WARN] {len(untracked_warnings)} privacy hit(s) in untracked local WIP files (do not commit without scrubbing):")
+        for w in untracked_warnings[:5]:
+            print(f"         {w}")
 
 
 def check_readme_links() -> None:
     readme = (PROJECT_ROOT / "README.md").read_text(encoding="utf-8")
-    # Verify every relative markdown image & file link resolves inside repo
+    # Verify every relative markdown image & file link resolves inside repo across key docs
     bad_links: List[str] = []
-    for m in re.finditer(r"!?\[[^\]]*\]\(([^)]+)\)", readme):
-        target = m.group(1).strip()
-        if target.startswith(("http://", "https://", "mailto:", "#")):
-            continue
-        target_clean = target.split("#", 1)[0]
-        if not (PROJECT_ROOT / target_clean).exists():
-            bad_links.append(target)
+    doc_files = (
+        "README.md",
+        "AGENTS.md",
+        "docs/CODEBASE_GUIDE.md",
+        "docs/BREAKTHROUGH_REPORT.md",
+    )
+    for rel_doc in doc_files:
+        doc_path = PROJECT_ROOT / rel_doc
+        doc_text = doc_path.read_text(encoding="utf-8")
+        for m in re.finditer(r"!?\[[^\]]*\]\(([^)]+)\)", doc_text):
+            target = m.group(1).strip()
+            if target.startswith(("http://", "https://", "mailto:", "#")):
+                continue
+            target_clean = target.split("#", 1)[0]
+            if not (doc_path.parent / target_clean).exists():
+                bad_links.append(f"{rel_doc} -> {target}")
     if bad_links:
-        raise AssertionError(f"Broken relative links in README.md: {bad_links}")
+        raise AssertionError(f"Broken relative links in release docs: {bad_links}")
 
     # Verify every CLI script and --flag referenced in README reproduction commands exists
     cmds = re.findall(r"`((?:LRT_TRITON_SCAN=1 )?python [^`]+)`", readme)
@@ -292,8 +363,12 @@ def check_quickstarts_cpu() -> None:
         if not buf.getvalue().strip():
             raise AssertionError(f"README quickstart #{idx} produced empty stdout")
 
-    # 2. Verify syntax of Python quickstarts in both HuggingFace Model Cards
-    for rel in ("huggingface/HyperDelta-125M/README.md", "huggingface/HyperDelta-7.2M-Sudoku/README.md"):
+    # 2. Verify syntax of Python quickstarts in all three HuggingFace Model Cards
+    for rel in (
+        "huggingface/HyperDelta-59M-BabyLM-v25-w3A/README.md",
+        "huggingface/HyperDelta-125M/README.md",
+        "huggingface/HyperDelta-7.2M-Sudoku/README.md",
+    ):
         card = (PROJECT_ROOT / rel).read_text(encoding="utf-8")
         card_blocks = re.findall(r"```python\r?\n(.*?)\r?\n```", card, flags=re.DOTALL)
         if not card_blocks:
@@ -330,7 +405,7 @@ def check_quickstarts_cpu() -> None:
 
 def main() -> None:
     print(f"\n{'='*88}")
-    print("  HYPERDELTA-RT v2.3 OPEN-SOURCE RELEASE PACKAGE HYGIENE AUDIT")
+    print("  HYPERDELTA-RT (v2.3–v2.5) OPEN-SOURCE RELEASE PACKAGE HYGIENE AUDIT")
     print(f"{'='*88}")
     check_required_files()
     check_pyproject()

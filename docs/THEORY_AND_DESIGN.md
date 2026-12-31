@@ -1,5 +1,7 @@
 # Theory & Architecture Design: Frontier Latent-Space Recurrent Transformers (Zero Chain-of-Thought)
 
+> **Scope Note:** This document captures the complete first-principles mathematical derivations, Tracks A–C foundations, and formal **Seven Universal Laws** (§9) through flagship **`HyperDelta-RT v2.3`**. For the current architecture lineage (`v2.3` → `v2.5`/`v2.5.1` BabyLM `#4` and newer work), repository map, and active CLI reference, start with [`AGENTS.md`](../AGENTS.md), [`docs/CODEBASE_GUIDE.md`](CODEBASE_GUIDE.md), and [`docs/BREAKTHROUGH_REPORT.md`](BREAKTHROUGH_REPORT.md).
+
 **Document Owner:** `@theorist` (Architecture Theorist & Frontier Researcher)  
 **Target Hardware Envelope:** Single NVIDIA RTX 4080 (`bf16` Tensor Cores, strict $\le 4.5\text{ GB}$ peak VRAM budget; ~1M–30M parameter research scale)  
 **Interface & Verification Alignment:** [`src/common.py`](../src/common.py), [`src/metrics.py`](../src/metrics.py), [`docs/EVAL_PROTOCOL.md`](EVAL_PROTOCOL.md), [`analysis/theory/verify_theory.py`](../analysis/theory/verify_theory.py)

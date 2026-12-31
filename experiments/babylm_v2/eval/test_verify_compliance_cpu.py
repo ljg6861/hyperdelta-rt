@@ -248,9 +248,8 @@ def test_tokenizer_provenance_gate() -> None:
 
 def test_hf_export_isolated_gate() -> None:
     print("[TEST 3] Isolated `python -I` HF export + architecture + full left-pad invariance gate...")
-    from src.common import ModelConfig
-    from src.models.hf_hyper_delta import export_hf_model_dir
-    from src.models.hyper_delta_v23 import HyperDeltaV23
+    from experiments.babylm_v2.hf_export_v2 import export_hf_model_v25_dir
+    from src.models.hyper_delta_v25 import HyperDeltaV25, build_v25_config
 
     with tempfile.TemporaryDirectory() as td:
         base = Path(td)
@@ -258,40 +257,25 @@ def test_hf_export_isolated_gate() -> None:
         from transformers import AutoTokenizer
 
         tok = AutoTokenizer.from_pretrained(str(tdir))
-        cfg = ModelConfig(
+        cfg = build_v25_config(
+            "v25_tiny",
             vocab_size=len(tok),
-            d_model=64,
-            n_heads=2,
-            d_ff=128,
+            pad_token_id=int(tok.pad_token_id),
             max_seq_len=512,
             dropout=0.0,
-            is_causal=True,
-            tie_embeddings=True,
-            pad_token_id=int(tok.pad_token_id),
+            emb_dropout=0.0,
+            attn_dropout=0.0,
             num_steps=2,
-            extra={
-                "k_train": 1,
-                "k_eval": 1,
-                "d_w": 32,
-                "n_ws_heads": 2,
-                "m_slots": 4,
-                "bookend_window": 64,
-                "ws_block_size": 16,
-                "chunk_size": 16,
-                "fixed_ws_block_size": True,
-                "coda_mode": "hybrid_alibi_delta",
-                "use_spectral_gate_init": True,
-                "use_coda_branch_norm": True,
-                "use_lyapunov_brake": True,
-                "gradient_checkpointing": False,
-            },
+            k_train=1,
+            k_eval=1,
+            gradient_checkpointing=False,
         )
-        model = HyperDeltaV23(cfg).eval()
-        hf_dir = export_hf_model_dir(
+        model = HyperDeltaV25(cfg).eval()
+        hf_dir = export_hf_model_v25_dir(
             ckpt_path=model,
             tokenizer_dir=tdir,
             out_dir=base / "hf_tiny",
-            eval_num_steps=2,
+            default_num_steps=2,
             eval_k=1,
         )
 
@@ -303,9 +287,9 @@ def test_hf_export_isolated_gate() -> None:
             pad_counts=(1, 5, 32, 64),
             pad_tol=1e-4,
             max_bookend_window=512,
-            check_eval_t_env=False,  # v2.3 does not have LRT_EVAL_T yet; v2.4 will!
+            check_eval_t_env=True,
         )
-        assert g.passed, f"Expected PASS for tiny v2.3 isolated HF export, got: {g.to_dict()}"
+        assert g.passed, f"Expected PASS for tiny v2.5 isolated HF export, got: {g.to_dict()}"
         lpi = g.details["left_pad_invariance"]
         rpi = g.details["right_pad_invariance"]
         print(
@@ -313,8 +297,8 @@ def test_hf_export_isolated_gate() -> None:
             f"Right LM={rpi['worst_lm_max_abs_diff']:.3e}, Base={rpi['worst_base_max_abs_diff']:.3e} across N={lpi['lengths_tested']} x P={lpi['pad_counts_tested']}"
         )
 
-        # Negative test: patch AutoModel class in exported modeling_hyperdelta.py to expose `.logits`
-        mod_file = hf_dir / "modeling_hyperdelta.py"
+        # Negative test: patch AutoModel class in exported modeling_hyperdelta_v25.py to expose `.logits`
+        mod_file = hf_dir / "modeling_hyperdelta_v25.py"
         txt = mod_file.read_text(encoding="utf-8")
         target_block = (
             "        return BaseModelOutput(\n"
@@ -329,7 +313,7 @@ def test_hf_export_isolated_gate() -> None:
             "        _bad_out.logits = last_hidden_state\n"
             "        return _bad_out",
         )
-        assert patched != txt, "Target BaseModelOutput block not found in modeling_hyperdelta.py"
+        assert patched != txt, "Target BaseModelOutput block not found in modeling_hyperdelta_v25.py"
         mod_file.write_text(patched, encoding="utf-8")
         g_bad = vc.verify_hf_export_isolated(
             hf_dir,
