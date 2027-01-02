@@ -1,0 +1,72 @@
+{
+  "arch": "hyperdelta_v26",
+  "param_counts": {
+    "total": 49843344,
+    "embed": 12845056,
+    "non_embed": 36998288,
+    "trainable": 49843344
+  },
+  "matched_spec": {
+    "arch": "hyperdelta_v26",
+    "vocab_size": 100352,
+    "target_params": 49900000,
+    "d_model": 512,
+    "d_emb": 128,
+    "n_heads": 4,
+    "n_layers": 12,
+    "d_ff": 792,
+    "rel_err": 0.0011353907815631263,
+    "total": 49843344,
+    "embed": 12845056,
+    "non_embed": 36998288,
+    "trainable": 49843344,
+    "n_prelude_layers": 12,
+    "n_core_layers": 0,
+    "n_coda_layers": 0,
+    "prelude_dw_conv": true,
+    "n_householder": 2
+  },
+  "optimizer_summary": {
+    "optimizer": "adamw",
+    "muon_params": 0,
+    "embed_params": 12845056,
+    "adam_decay_params": 36947456,
+    "adam_nodecay_params": 50832,
+    "split_muon_tensors": 0
+  },
+  "self_distill": {
+    "mode": "none",
+    "weight": 0.0,
+    "lr_gated_ema": false,
+    "ema_decay": 0.0
+  },
+  "final_step": 15000,
+  "tokens_seen": 275344290,
+  "best_val_score": 100.0,
+  "last_train_metrics": {
+    "step": 15000,
+    "epoch": 3,
+    "tokens_seen": 275344290,
+    "loss": 0.0,
+    "ce_loss": 0.0,
+    "z_loss": 0.0,
+    "mid_ce_loss": 0.0,
+    "lr": 6e-05,
+    "grad_norm": 0.0,
+    "tok_per_sec": 12442.9,
+    "peak_vram_mb": 20033.6,
+    "curriculum_max_len": 999999,
+    "val_loss": 18.141613421767026,
+    "val_ppl": 75648897.30098522,
+    "val_comp_loss": 1.4950485002080788e-09,
+    "val_mc_acc_pct": 100.0
+  },
+  "last_val_metrics": {
+    "val_loss": 18.141613421767026,
+    "val_ppl": 75648897.30098522,
+    "val_comp_loss": 1.4950485002080788e-09,
+    "val_mc_acc_pct": 100.0
+  },
+  "last_ckpt": "/content/sb_runs/colab_p2i_v27_49M_k2_d512_e128_1200_15k_275M_s42/last.pt",
+  "best_ckpt": "/content/sb_runs/colab_p2i_v27_49M_k2_d512_e128_1200_15k_275M_s42/best_val.pt"
+}

@@ -1,0 +1,61 @@
+{
+  "arch": "vanilla_gdn_pm",
+  "param_counts": {
+    "total": 38033760,
+    "embed": 25690112,
+    "non_embed": 12343648,
+    "trainable": 38033760
+  },
+  "matched_spec": {
+    "arch": "vanilla_gdn_pm",
+    "vocab_size": 100352,
+    "target_params": 38000000,
+    "d_model": 256,
+    "d_emb": null,
+    "n_heads": 4,
+    "n_layers": 12,
+    "d_ff": 904,
+    "rel_err": 0.0008884210526315789,
+    "total": 38033760,
+    "embed": 25690112,
+    "non_embed": 12343648,
+    "trainable": 38033760
+  },
+  "optimizer_summary": {
+    "optimizer": "adamw",
+    "muon_params": 0,
+    "embed_params": 25690112,
+    "adam_decay_params": 12324864,
+    "adam_nodecay_params": 18784,
+    "split_muon_tensors": 0
+  },
+  "final_step": 11000,
+  "tokens_seen": 118486458,
+  "best_val_score": 100.0,
+  "last_train_metrics": {
+    "step": 11000,
+    "epoch": 3,
+    "tokens_seen": 118486458,
+    "loss": 0.0,
+    "ce_loss": 0.0,
+    "z_loss": 0.0,
+    "mid_ce_loss": 0.0,
+    "lr": 0.0001,
+    "grad_norm": 0.0,
+    "tok_per_sec": 10802.8,
+    "peak_vram_mb": 5845.6,
+    "curriculum_max_len": 999999,
+    "val_loss": 14.90515207747004,
+    "val_ppl": 2973208.044410112,
+    "val_comp_loss": 1.2094294043152352e-07,
+    "val_mc_acc_pct": 100.0
+  },
+  "last_val_metrics": {
+    "val_loss": 14.90515207747004,
+    "val_ppl": 2973208.044410112,
+    "val_comp_loss": 1.2094294043152352e-07,
+    "val_mc_acc_pct": 100.0
+  },
+  "last_ckpt": "<statebench_root>/runs/p2c_gdn_pm_isoflop_11k_s42/last.pt",
+  "best_ckpt": "<statebench_root>/runs/p2c_gdn_pm_isoflop_11k_s42/best_val.pt"
+}

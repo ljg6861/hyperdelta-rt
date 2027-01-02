@@ -1,0 +1,81 @@
+{
+  "arch": "hyperdelta_v26",
+  "param_counts": {
+    "total": 38019424,
+    "embed": 25690112,
+    "non_embed": 12329312,
+    "trainable": 38019424
+  },
+  "matched_spec": {
+    "arch": "hyperdelta_v26",
+    "vocab_size": 100352,
+    "target_params": 38000000,
+    "d_model": 256,
+    "d_emb": null,
+    "n_heads": 4,
+    "n_layers": 12,
+    "d_ff": 888,
+    "rel_err": 0.0005111578947368421,
+    "total": 38019424,
+    "embed": 25690112,
+    "non_embed": 12329312,
+    "trainable": 38019424,
+    "n_prelude_layers": 1,
+    "n_core_layers": 10,
+    "n_coda_layers": 1,
+    "prelude_dw_conv": true
+  },
+  "optimizer_summary": {
+    "optimizer": "adamw",
+    "muon_params": 0,
+    "embed_params": 25690112,
+    "adam_decay_params": 12309248,
+    "adam_nodecay_params": 20064,
+    "split_muon_tensors": 0
+  },
+  "self_distill": {
+    "mode": "online_ema",
+    "ema_decay": 0.998,
+    "lr_gated_ema": true,
+    "weight": 0.12,
+    "temp": 2.0,
+    "topk": 64,
+    "start_frac": 0.15,
+    "anneal_start": 0.7,
+    "ema_sync": 50,
+    "teacher_T": 4,
+    "teacher_K": null,
+    "every": 1
+  },
+  "final_step": 15000,
+  "tokens_seen": 275344290,
+  "best_val_score": 100.0,
+  "last_train_metrics": {
+    "step": 15000,
+    "epoch": 3,
+    "tokens_seen": 275344290,
+    "loss": 2e-06,
+    "ce_loss": 2e-06,
+    "z_loss": 0.0,
+    "mid_ce_loss": 0.0,
+    "lr": 6e-05,
+    "grad_norm": 0.0,
+    "tok_per_sec": 9990.4,
+    "peak_vram_mb": 28843.0,
+    "curriculum_max_len": 999999,
+    "kd_loss": 0.001979,
+    "cur_kd_w": 2.7e-05,
+    "val_loss": 14.12683616824638,
+    "val_ppl": 1365233.6829462189,
+    "val_comp_loss": 1.941770037377568e-06,
+    "val_mc_acc_pct": 100.0
+  },
+  "last_val_metrics": {
+    "val_loss": 14.12683616824638,
+    "val_ppl": 1365233.6829462189,
+    "val_comp_loss": 1.941770037377568e-06,
+    "val_mc_acc_pct": 100.0
+  },
+  "last_ckpt": "/content/sb_runs/colab_p2h_v265_38M_1101_lr6e4_325M_s42/last.pt",
+  "best_ckpt": "/content/sb_runs/colab_p2h_v265_38M_1101_lr6e4_325M_s42/best_val.pt"
+}

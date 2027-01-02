@@ -1,0 +1,81 @@
+{
+  "arch": "hyperdelta_v26",
+  "param_counts": {
+    "total": 49920592,
+    "embed": 25690112,
+    "non_embed": 24230480,
+    "trainable": 49920592
+  },
+  "matched_spec": {
+    "arch": "hyperdelta_v26",
+    "vocab_size": 100352,
+    "target_params": 49920000,
+    "d_model": 512,
+    "d_emb": 256,
+    "n_heads": 4,
+    "n_layers": 10,
+    "d_ff": 664,
+    "rel_err": 1.1858974358974359e-05,
+    "total": 49920592,
+    "embed": 25690112,
+    "non_embed": 24230480,
+    "trainable": 49920592,
+    "n_prelude_layers": 2,
+    "n_core_layers": 6,
+    "n_coda_layers": 2,
+    "prelude_dw_conv": true
+  },
+  "optimizer_summary": {
+    "optimizer": "adamw",
+    "muon_params": 0,
+    "embed_params": 25690112,
+    "adam_decay_params": 24196608,
+    "adam_nodecay_params": 33872,
+    "split_muon_tensors": 0
+  },
+  "self_distill": {
+    "mode": "online_ema",
+    "ema_decay": 0.998,
+    "lr_gated_ema": true,
+    "weight": 0.12,
+    "temp": 2.0,
+    "topk": 64,
+    "start_frac": 0.15,
+    "anneal_start": 0.7,
+    "ema_sync": 50,
+    "teacher_T": 4,
+    "teacher_K": null,
+    "every": 1
+  },
+  "final_step": 5000,
+  "tokens_seen": 107701686,
+  "best_val_score": 100.0,
+  "last_train_metrics": {
+    "step": 5000,
+    "epoch": 3,
+    "tokens_seen": 107701686,
+    "loss": 1.6e-05,
+    "ce_loss": 1.5e-05,
+    "z_loss": 0.0,
+    "mid_ce_loss": 0.0,
+    "lr": 5e-05,
+    "grad_norm": 0.0001,
+    "tok_per_sec": 3783.4,
+    "peak_vram_mb": 17132.7,
+    "curriculum_max_len": 999999,
+    "kd_loss": 0.013177,
+    "cur_kd_w": 8e-05,
+    "val_loss": 14.425941696918136,
+    "val_ppl": 1841225.0515245749,
+    "val_comp_loss": 3.0225812255565762e-05,
+    "val_mc_acc_pct": 100.0
+  },
+  "last_val_metrics": {
+    "val_loss": 14.425941696918136,
+    "val_ppl": 1841225.0515245749,
+    "val_comp_loss": 3.0225812255565762e-05,
+    "val_mc_acc_pct": 100.0
+  },
+  "last_ckpt": "<statebench_root>/runs/p2h_v265_49M_wd262_mup5e4_s42/last.pt",
+  "best_ckpt": "<statebench_root>/runs/p2h_v265_49M_wd262_mup5e4_s42/best_val.pt"
+}

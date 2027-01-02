@@ -1,0 +1,61 @@
+{
+  "arch": "hyperdelta_v26",
+  "param_counts": {
+    "total": 37968200,
+    "embed": 25690112,
+    "non_embed": 12278088,
+    "trainable": 37968200
+  },
+  "matched_spec": {
+    "arch": "hyperdelta_v26",
+    "vocab_size": 100352,
+    "target_params": 38000000,
+    "d_model": 256,
+    "d_emb": null,
+    "n_heads": 4,
+    "n_layers": 12,
+    "d_ff": 904,
+    "rel_err": 0.0008368421052631579,
+    "total": 37968200,
+    "embed": 25690112,
+    "non_embed": 12278088,
+    "trainable": 37968200
+  },
+  "optimizer_summary": {
+    "optimizer": "adamw",
+    "muon_params": 0,
+    "embed_params": 25690112,
+    "adam_decay_params": 12253184,
+    "adam_nodecay_params": 24904,
+    "split_muon_tensors": 0
+  },
+  "final_step": 5000,
+  "tokens_seen": 53734043,
+  "best_val_score": 98.44,
+  "last_train_metrics": {
+    "step": 5000,
+    "epoch": 3,
+    "tokens_seen": 53734043,
+    "loss": 0.007485,
+    "ce_loss": 0.007485,
+    "z_loss": 0.0,
+    "mid_ce_loss": 0.0,
+    "lr": 0.0001,
+    "grad_norm": 0.8256,
+    "tok_per_sec": 4201.6,
+    "peak_vram_mb": 15513.9,
+    "curriculum_max_len": 999999,
+    "val_loss": 9.871589598852445,
+    "val_ppl": 19372.10839302294,
+    "val_comp_loss": 0.00020235478654553562,
+    "val_mc_acc_pct": 98.44
+  },
+  "last_val_metrics": {
+    "val_loss": 9.871589598852445,
+    "val_ppl": 19372.10839302294,
+    "val_comp_loss": 0.00020235478654553562,
+    "val_mc_acc_pct": 98.44
+  },
+  "last_ckpt": "<statebench_root>/runs/p2c_v263_horizon_w32_L12_T4_s42/last.pt",
+  "best_ckpt": "<statebench_root>/runs/p2c_v263_horizon_w32_L12_T4_s42/best_val.pt"
+}

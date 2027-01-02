@@ -1,0 +1,8 @@
+vendor/
+sources/
+cache/
+*.tar.gz
+*.pdf
+*.parquet
+*.arrow
+*.jsonl

@@ -1,0 +1,64 @@
+{
+  "arch": "hyperdelta_v26",
+  "param_counts": {
+    "total": 37968272,
+    "embed": 25690112,
+    "non_embed": 12278160,
+    "trainable": 37968272
+  },
+  "matched_spec": {
+    "arch": "hyperdelta_v26",
+    "vocab_size": 100352,
+    "target_params": 38000000,
+    "d_model": 256,
+    "d_emb": null,
+    "n_heads": 4,
+    "n_layers": 12,
+    "d_ff": 904,
+    "rel_err": 0.0008349473684210526,
+    "total": 37968272,
+    "embed": 25690112,
+    "non_embed": 12278160,
+    "trainable": 37968272
+  },
+  "optimizer_summary": {
+    "optimizer": "adamw",
+    "muon_params": 0,
+    "embed_params": 25690112,
+    "adam_decay_params": 12253220,
+    "adam_nodecay_params": 24940,
+    "split_muon_tensors": 0
+  },
+  "final_step": 5000,
+  "tokens_seen": 53848899,
+  "best_val_score": 100.0,
+  "last_train_metrics": {
+    "step": 5000,
+    "epoch": 3,
+    "tokens_seen": 53848899,
+    "loss": 4e-06,
+    "ce_loss": 4e-06,
+    "z_loss": 0.0,
+    "mid_ce_loss": 0.0,
+    "lr": 0.0001,
+    "grad_norm": 0.0001,
+    "tok_per_sec": 5730.8,
+    "peak_vram_mb": 16320.9,
+    "curriculum_max_len": 999999,
+    "veto_gate_mean": 0.19869,
+    "veto_rate": 0.99945,
+    "delta_norm_mean": 3.81222,
+    "val_loss": 11.635420432295522,
+    "val_ppl": 113031.34315598794,
+    "val_comp_loss": 3.749856177660292e-06,
+    "val_mc_acc_pct": 100.0
+  },
+  "last_val_metrics": {
+    "val_loss": 11.635420432295522,
+    "val_ppl": 113031.34315598794,
+    "val_comp_loss": 3.749856177660292e-06,
+    "val_mc_acc_pct": 100.0
+  },
+  "last_ckpt": "/workspace/runs/p2c_v263_delta_veto_L12_T4_s42/last.pt",
+  "best_ckpt": "/workspace/runs/p2c_v263_delta_veto_L12_T4_s42/best_val.pt"
+}
